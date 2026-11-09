@@ -325,6 +325,12 @@ class DialogueValidationTest(unittest.TestCase):
             with self.assertRaises(DialogueRejected):
                 validate_lines([line])
 
+    def test_row_definition_does_not_claim_the_selected_flower_is_strong(self):
+        validate_lines(["Smell strength is how strong it smells. This one's is faint."],
+                       flower=FLOWERS[0], must_convey=("smell",), observe=True)
+        with self.assertRaises(DialogueRejected):
+            validate_lines(["This flower's smell is strong."], flower=FLOWERS[0])
+
 
 if __name__ == "__main__":
     unittest.main()

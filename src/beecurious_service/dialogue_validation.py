@@ -84,7 +84,8 @@ def validate_facts(text: str, flower: dict | None) -> None:
     word_pattern = "|".join(number_words)
     def convert_number(match):
         before = lower[max(0, match.start() - 12):match.start()]
-        if match.group() == "one" and re.search(r"\b(?:this|that|which|each|every|another|stage)\s*$", before):
+        if match.group() == "one" and re.search(
+                r"\b(?:this|that|which|each|every|another|the|stage|find|pick|choose)\s*$", before):
             return match.group()
         return ".".join(str(number_words[w.strip()]) for w in match.group().split(" point "))
     lower = re.sub(rf"\b(?:{word_pattern})(?: point (?:{word_pattern}))?\b", convert_number, lower)
@@ -101,6 +102,9 @@ def validate_facts(text: str, flower: dict | None) -> None:
         if not isinstance(actual, (float, int)) or float(match.group()) != round(actual, 1):
             raise DialogueRejected("wrong_number")
     # Qualitative descriptions must agree with the same row too.
+    # A row definition ("how strong it smells") is not a claim that this
+    # flower has a strong smell. Keep actual claims subject to the same checks.
+    claims = re.sub(r"\bhow strong\b", "how", lower)
     checks = {
         "smell_strength": (("faint", "weak"), ("medium",), ("strong",)),
         "nectar_sweetness": (("little sweet",), ("kinda sweet",), ("super sweet",)),
@@ -112,7 +116,7 @@ def validate_facts(text: str, flower: dict | None) -> None:
             continue
         expected = 0 if actual < 3.3 else 2 if actual > 4.7 else 1
         for index, phrases in enumerate(levels):
-            if index != expected and any(p in lower for p in phrases):
+            if index != expected and any(p in claims for p in phrases):
                 raise DialogueRejected("wrong_level")
     if flower:
         actual_color = str(flower.get("color", "")).lower()
