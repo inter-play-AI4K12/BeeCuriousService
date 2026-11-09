@@ -12,17 +12,24 @@ class AgentCommand:
     type: str
     args: list[str]
     command_id: str | None = None
+    stage_run_id: str | None = None
+    director_revision: int | None = None
+    goal_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the command in the JSON wire format."""
         command = {"type": self.type, "args": self.args}
         if self.command_id:
             command["command_id"] = self.command_id
+        if self.stage_run_id is not None:
+            command.update(stage_run_id=self.stage_run_id,
+                           director_revision=self.director_revision, goal_id=self.goal_id)
         return command
 
     def issued(self) -> "AgentCommand":
         """Return this command with a service-generated execution identifier."""
-        return AgentCommand(self.type, self.args, self.command_id or str(uuid4()))
+        return AgentCommand(self.type, self.args, self.command_id or str(uuid4()),
+                            self.stage_run_id, self.director_revision, self.goal_id)
 
 
 def validate_commands(raw_commands: Any) -> list[AgentCommand]:

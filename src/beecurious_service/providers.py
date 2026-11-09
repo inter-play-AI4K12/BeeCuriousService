@@ -28,6 +28,7 @@ class AgentProvider(Protocol):
         event: dict[str, Any],
         previous_response_id: str | None,
         prior_assistant_lines: list[str] | None = None,
+        timeout_seconds: float = 60,
     ) -> ProviderResult:
         """Generate commands for an event.
 
@@ -47,11 +48,14 @@ class MockAgentProvider:
         event: dict[str, Any],
         previous_response_id: str | None,
         prior_assistant_lines: list[str] | None = None,
+        timeout_seconds: float = 60,
     ) -> ProviderResult:
-        del instructions, previous_response_id, prior_assistant_lines
+        del instructions, previous_response_id, prior_assistant_lines, timeout_seconds
         event_type = event.get("event_type")
 
-        if event_type == "game_start":
+        if event_type == "observe_wording":
+            raw = [{"type": "say", "args": [event["fallback"]]}]
+        elif event_type == "game_start":
             raw = [
                 {"type": "say", "args": ["Hi! I'm Bip. What should we explore first?"]},
                 {"type": "fly_to", "args": ["player"]},
@@ -79,6 +83,7 @@ class OpenAIAgentProvider:
         event: dict[str, Any],
         previous_response_id: str | None,
         prior_assistant_lines: list[str] | None = None,
+        timeout_seconds: float = 60,
     ) -> ProviderResult:
         payload: dict[str, Any] = {
             "model": self._settings.model,
@@ -108,7 +113,7 @@ class OpenAIAgentProvider:
         try:
             with request.urlopen(
                 http_request,
-                timeout=60,
+                timeout=timeout_seconds,
                 context=self._ssl_context,
             ) as response:
                 response_body = json.loads(response.read().decode("utf-8"))

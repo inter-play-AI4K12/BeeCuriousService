@@ -5,6 +5,7 @@ from dataclasses import replace
 from beecurious_service import activities
 from beecurious_service.agents.registry import create_agent_registry
 from beecurious_service.features import BipFeatures
+from beecurious_service.goals import EXTRA_LINES, OBSERVE_CARDS
 
 
 ALL_ON = BipFeatures(
@@ -69,6 +70,11 @@ JAVA_BEATS = {
 
 
 def _spoken_lines():
+    for name, line in EXTRA_LINES.items():
+        yield f"observe/director/{name}", line
+    for name, card in OBSERVE_CARDS.items():
+        for line in card.fallback_lines:
+            yield f"observe/goal/{name}", line
     for activity, table in activities.ACTIVITIES.items():
         for name, beat in table.items():
             for line in (beat.say_before, beat.say):
