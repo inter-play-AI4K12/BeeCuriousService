@@ -10,7 +10,7 @@ import time
 
 from beecurious_service.activities import ACTIVITIES
 from beecurious_service.dialogue_validation import (
-    DialogueRejected, TRAIT_WORDS, normalized, safe_name, unsafe_text, validate_lines,
+    DialogueRejected, TRAIT_WORDS, normalized, safe_name, unsafe_text, validate_facts, validate_lines,
 )
 from beecurious_service.goals import EXTRA_LINES, OBSERVE_CARDS, REQUIRED_GOALS, SEQUENCE
 from beecurious_service.models import AgentCommand
@@ -129,6 +129,7 @@ class ObserveDirector:
             self.since = self.now
         self.revision = revision
         commands: list[AgentCommand] = []
+        ready_event = False
         for event in snapshot.get("game_events", []):
             key = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
             if key in self.seen:
@@ -140,6 +141,8 @@ class ObserveDirector:
             if details.get("stage_run_id") != self.run_id:
                 continue
             kind = event.get("event_type")
+            if kind == "observe_ready" and details.get("revision") == self.revision:
+                ready_event = True
             if kind == "player_speech_started":
                 self.player_speaking = True
                 self.waiting_transcription = True
@@ -175,7 +178,7 @@ class ObserveDirector:
             return commands
         if self.beat and not self.pending and not commands:
             # A new revision invalidates pending work but never pretends it was heard.
-            ready = self.since is None or self.now - self.since >= 8
+            ready = ready_event or self.since is None or self.now - self.since >= 8
             if ready and self.lines:
                 commands = [self._issue_line(self.lines.pop(0))]
             elif ready and not self.prompted:
@@ -184,10 +187,10 @@ class ObserveDirector:
                 if (self.now - self.since) * 50 >= self.card.silence_ms:
                     if self.beat == "questions":
                         self._complete("questions_answered_then_silence")
-                    elif self.beat == "hello" and self.hints.get(self.beat, 0) >= 2:
+                    elif self.beat == "hello" and self.hints.get(self.beat, 0) >= 1:
                         self._complete("name_invitations_exhausted")
                     else:
-                        commands = self._hint("no_speech", provider)
+                        commands = self._hint("no_speech", provider, suggest=True)
         return commands
 
     def _complete(self, evidence: str):
@@ -195,6 +198,7 @@ class ObserveDirector:
             return
         self.completed.add(self.beat)
         self.evidence[self.beat] = evidence
+        self._log("no_speech", "advance", "code", 0, "goal_met", trigger=evidence)
         self.index += 1
         self.prompted = False
         self.answer_met = False
@@ -211,7 +215,9 @@ class ObserveDirector:
         if self.beat == "rows_check":
             return bool(re.fullmatch(r"(?:the )?water(?: needed)?(?: row)?[.! ]*", value))
         if self.beat == "questions":
-            return bool(re.fullmatch(r"(?:no|nope|nah|no questions|ready|let's go|all good)[.! ]*", value))
+            return bool(re.fullmatch(
+                r"(?:no|nope|nah|no questions|no thanks|nothing|none|ready|let's go|all good|"
+                r"i'm good|im good|what's next|can we move on)[.!? ]*", value))
         if not flower:
             return False
         # Evidence comes from a targeted flower plus a checkable description, never from
@@ -233,14 +239,9 @@ class ObserveDirector:
             if expected and expected in value:
                 descriptive = True
         try:
-            validate_lines([text], flower=flower)
+            validate_facts(text, flower)
         except DialogueRejected:
-            # Kids need not follow Bip's voice rules. Check only contradictory facts.
-            try:
-                validate_lines([text[:500]], flower=flower)
-            except DialogueRejected as exc:
-                if str(exc) in {"wrong_number", "wrong_level", "wrong_color", "unbound_number"}:
-                    return False
+            return False
         if self.beat == "explore_ask" and descriptive:
             self.first_find = dict(flower)
             return True
@@ -258,6 +259,8 @@ class ObserveDirector:
         self.answer_met = False
         self.since = self.now
         category = classify(text, awaiting_name=self.beat == "hello")
+        if category != "unsafe" and self.beat == "questions" and self._answer_evidence(text):
+            category = "answer"
         if category == "unsafe":
             return self._speak("redirect", category, provider, fixed=EXTRA_LINES["unsafe"])
         if category in {"off_topic", "silly"}:
@@ -279,7 +282,7 @@ class ObserveDirector:
             return self._speak("acknowledge", category, provider, kid=text)
         return self._hint(category, provider, kid=text)
 
-    def _hint(self, category: str, provider, kid: str = "") -> list[AgentCommand]:
+    def _hint(self, category: str, provider, kid: str = "", suggest: bool = False) -> list[AgentCommand]:
         if not self.card:
             return []
         tier = self.hints.get(self.beat, 0)
@@ -290,10 +293,35 @@ class ObserveDirector:
             self._log(category, "wait", "fallback", 0, "hint_limit")
             return []
         self.hints[self.beat] = tier + 1
-        return self._speak("hint", category, provider, kid=kid)
+        focus = None
+        fixed = None
+        if (suggest or category == "dont_know") and self.beat in {"explore_ask", "explore_different"}:
+            flowers = [f for f in self.snapshot.get("flowers", {}).get("items", [])
+                       if not f.get("withered") and (not self.first_find or f["id"] != self.first_find["id"])]
+            if flowers:
+                if self.beat == "explore_different" and self.first_find:
+                    focus = max(flowers, key=lambda f: sum(
+                        (v - self.first_find.get("traits", {}).get(k, v)) ** 2
+                        for k, v in f.get("traits", {}).items()))
+                    fixed = ACTIVITIES["observe"]["different_suggest_0"].say.format(**self._details(focus))
+                else:
+                    focus = max(flowers, key=lambda f: max(
+                        abs(v - 4) for k, v in f.get("traits", {}).items()
+                        if k in {"smell_strength", "nectar_sweetness", "water_needed"}))
+                    traits = focus["traits"]
+                    key = max(("smell_strength", "nectar_sweetness", "water_needed"),
+                              key=lambda k: abs(traits[k] - 4))
+                    label, words = {
+                        "smell_strength": ("smell", ("faint", "medium", "strong")),
+                        "nectar_sweetness": ("nectar", ("a little sweet", "kinda sweet", "super sweet")),
+                        "water_needed": ("water need", ("low", "medium", "high")),
+                    }[key]
+                    fixed = ACTIVITIES["observe"]["explore_suggest_0"].say.format(
+                        **self._details(focus), trait_label=label, trait_word=_level(traits[key], words))
+        return self._speak("hint", category, provider, kid=kid, fixed=fixed, focus=focus)
 
-    def _details(self) -> dict:
-        flower = self.flower()
+    def _details(self, flower=None) -> dict:
+        flower = flower or self.flower()
         if not flower:
             flower = next((f for f in self.snapshot.get("flowers", {}).get("items", [])
                            if not f.get("withered")), {})
@@ -326,12 +354,14 @@ class ObserveDirector:
         return self.card.fallback_lines[0].format(**self._details())
 
     def _speak(self, move: str, category: str, provider, *, kid: str = "",
-               fixed: str | None = None, opening: bool = False) -> list[AgentCommand]:
+               fixed: str | None = None, opening: bool = False,
+               focus: dict | None = None) -> list[AgentCommand]:
         card = self.card
         if not card:
             return []
         fallback = fixed or self._fallback(move, category)
         lines = [fallback]
+        conveyed = True
         source, reason = "fallback", "scripted_move" if fixed else "turn_limit"
         started = time.monotonic()
         count = self.turns.get(card.id, 0)
@@ -348,6 +378,8 @@ class ObserveDirector:
             instructions = (
                 "You write Bip's WORDING only. Code owns goals, timing, evidence and stage exits. "
                 "Return JSON commands containing one or two say commands and nothing else. "
+                'Use exactly {"commands":[{"type":"say","args":["one short line"]}]}. '
+                "Do not use markdown fences, text fields, say keys, tools or other command shapes. "
                 "Each line is at most 15 words, one exclamation maximum, no em dash, semicolon, "
                 "or any form of buzz. Speak warmly to a middle schooler holding X to talk. "
                 "React to kid_words before continuing the current goal. Never repeat unsafe input. "
@@ -370,7 +402,7 @@ class ObserveDirector:
                 if any(c.type != "say" or len(c.args) != 1 for c in result.commands):
                     raise DialogueRejected("wording_only")
                 lines = validate_lines(
-                    [c.args[0] for c in result.commands], flower=self.flower(),
+                    [c.args[0] for c in result.commands], flower=focus or self.flower(),
                     must_convey=card.must_convey if opening else (), observe=True)
                 source, reason = "llm", ""
             except TimeoutError:
@@ -383,20 +415,28 @@ class ObserveDirector:
         # Fallbacks go through the same gate, after placeholder expansion.
         if source == "fallback":
             try:
-                lines = validate_lines([fallback], flower=self.flower(), observe=True)
+                lines = validate_lines([fallback], flower=focus or self.flower(),
+                                       must_convey=card.must_convey if opening else (), observe=True)
             except DialogueRejected:
                 lines = validate_lines([EXTRA_LINES["check"]], observe=True)
                 reason += ":fallback_rejected"
+                conveyed = False
         self.lines = lines[1:]
-        self.turn_opening = opening
-        self.after_speech = (opening and card.exit_when == "speech_finished") or self.answer_met
+        self.turn_opening = opening and conveyed
+        self.after_speech = (opening and conveyed and card.exit_when == "speech_finished") or self.answer_met
         self._log(category, move, source, round((time.monotonic() - started) * 1000), reason,
                   input_text=kid if category not in {"unsafe", "off_topic", "silly"} else None,
-                  output_lines=lines)
+                  output_lines=lines, focus_flower=focus or self.flower())
         commands = []
+        if focus:
+            commands.append(self._tag(AgentCommand("fly_to", ["flower", str(focus["id"])])))
         if opening and self.beat == "show_flower":
-            flower = next((f for f in self.snapshot.get("flowers", {}).get("items", [])
-                           if not f.get("withered")), None)
+            available = [f for f in self.snapshot.get("flowers", {}).get("items", [])
+                         if not f.get("withered")]
+            player = self.snapshot.get("player", {}).get("position", [0, 0, 0])
+            flower = min(available, key=lambda f: sum(
+                (a - b) ** 2 for a, b in zip(f.get("position", player), player)),
+                default=None)
             if flower:
                 commands.append(self._tag(AgentCommand("fly_to", ["flower", str(flower["id"])])))
         commands.append(self._issue_line(lines[0]))
@@ -415,6 +455,7 @@ class ObserveDirector:
         decision = {
             "stage_run_id": self.run_id, "revision": self.revision,
             "goal": self.card.id if self.card else None, "input_class": category,
+            "game_tick": self.now, "flower": self.flower(),
             "move": move, "source": source, "latency_ms": latency_ms, "reason": reason,
             "hint_level": self.hints.get(self.beat, 0), "unsafe_flag": category == "unsafe",
             "evidence": dict(self.evidence), **extra,

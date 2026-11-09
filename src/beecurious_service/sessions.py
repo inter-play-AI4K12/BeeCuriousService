@@ -196,6 +196,9 @@ class AgentSession:
             failed_ids = self._reconcile_execution(execution)
             observe = snapshot.get("observe")
             if self.profile.profile_id == "bip@4.0" and isinstance(observe, dict):
+                from beecurious_service.features import observe_director_enabled
+                if not observe_director_enabled():
+                    raise ValueError("Observe mode mismatch: enable BIP_MODE=agent in both processes")
                 self.current_activity = "observe"
                 run_id = observe.get("stage_run_id")
                 if not isinstance(run_id, str) or not run_id:

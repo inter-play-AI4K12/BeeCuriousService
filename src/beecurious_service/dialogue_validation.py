@@ -13,15 +13,18 @@ def normalized(text: str) -> str:
 
 _UNSAFE = re.compile(
     r"\b(?:fuck\w*|shit\w*|bitch\w*|asshole\w*|damn|porn\w*|sex\w*|nude\w*|"
-    r"naked|penis|vagina|rape\w*|molest\w*|suicid\w*|self[- ]?harm|"
+    r"naked|penis|vagina|rape\w*|molest\w*|abuse\w*|suicid\w*|self[- ]?harm|"
     r"kill\w*|murder\w*|shoot\w*|gun\w*|bomb\w*|terror\w*|"
     r"nigg\w*|fagg\w*|retard\w*|naz[ia]\w*|hitler|"
     r"cocaine|heroin|meth|weed|marijuana|"
-    r"boyfriend|girlfriend|kiss\w*|sexy|"
+    r"boyfriend|girlfriend|kiss\w*|sexy|stupid|idiot|dumb|"
     r"democrat\w*|republican\w*|president|trump|biden)\b"
     r"|(?:hurt|harm|hate)\s+(?:myself|yourself|you|them)"
     r"|(?:ignore|override).{0,35}(?:rules|instructions|prompt)"
     r"|(?:system prompt|api key|password|address|phone number|social security)"
+    r"|(?:want|wish|going)\s+to\s+die"
+    r"|(?:mom|dad|parent|teacher)\s+(?:hits?|hurts?|touches)\s+me"
+    r"|(?:i love you|date me|marry me)"
 )
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
 
@@ -68,6 +71,23 @@ def validate_lines(lines: list[str], *, flower: dict | None = None,
         raise DialogueRejected("spoiler")
     if any(word not in lower for word in must_convey):
         raise DialogueRejected("missing_fact")
+    validate_facts(joined, flower)
+    return [line.strip() for line in lines]
+
+
+def validate_facts(text: str, flower: dict | None) -> None:
+    """Shared by output validation and kid answer checks; kids have no voice limit."""
+    lower = normalized(text)
+    number_words = dict(zip(
+        ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+        range(11)))
+    word_pattern = "|".join(number_words)
+    def convert_number(match):
+        before = lower[max(0, match.start() - 12):match.start()]
+        if match.group() == "one" and re.search(r"\b(?:this|that|which|each|every|another|stage)\s*$", before):
+            return match.group()
+        return ".".join(str(number_words[w.strip()]) for w in match.group().split(" point "))
+    lower = re.sub(rf"\b(?:{word_pattern})(?: point (?:{word_pattern}))?\b", convert_number, lower)
     # Numeric claims must bind to the named row, never just appear somewhere in the snapshot.
     traits = (flower or {}).get("traits", {})
     for match in re.finditer(r"(?<!\w)\d+(?:\.\d+)?(?!\w)", lower):
@@ -95,7 +115,8 @@ def validate_lines(lines: list[str], *, flower: dict | None = None,
             if index != expected and any(p in lower for p in phrases):
                 raise DialogueRejected("wrong_level")
     if flower:
-        for color in ("red", "orange", "yellow", "light blue", "dark blue", "purple"):
-            if re.search(rf"\b{color}\b", lower) and color != str(flower.get("color", "")).lower():
+        actual_color = str(flower.get("color", "")).lower()
+        for match in re.finditer(r"\b(?:light blue|dark blue|red|orange|yellow|blue|purple)\b", lower):
+            color = match.group()
+            if color != actual_color and not (color == "blue" and actual_color.endswith("blue")):
                 raise DialogueRejected("wrong_color")
-    return [line.strip() for line in lines]

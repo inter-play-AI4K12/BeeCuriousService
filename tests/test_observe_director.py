@@ -174,6 +174,63 @@ class ObserveDirectorTest(unittest.TestCase):
         self.assertFalse(h.director.status()["complete"])
         self.assertLessEqual(h.director.hints["point_at"], 3)
 
+    def test_exploration_hint_waits_a_minute_and_flies_to_real_flower(self):
+        h = Harness("explore_ask")
+        h.tick()
+        h.finish()
+        self.assertEqual(h.tick(ticks=1199), [])
+        commands = h.tick(ticks=1)
+        self.assertEqual(commands[0].type, "fly_to")
+        self.assertIn(int(commands[0].args[1]), {7, 8})
+        self.assertEqual(commands[1].type, "say")
+        self.assertEqual(h.director.decisions[-1]["input_class"], "no_speech")
+
+    def test_name_and_previous_answers_are_supplied_to_wording_only(self):
+        provider = WordingProvider(["Yep, Sam, this flower is purple!"])
+        h = Harness("explore_ask", provider)
+        h.director.name = "Sam"
+        h.tick()
+        h.utter("This flower is purple")
+        event = provider.events[-1]
+        self.assertEqual(event["name"], "Sam")
+        self.assertIn("This flower is purple", event["earlier_answers"])
+        self.assertEqual(event["move"], "acknowledge")
+
+    def test_model_cannot_issue_stage_completion_or_movement(self):
+        class BadProvider:
+            def generate(self, **kwargs):
+                return ProviderResult([AgentCommand("done", [])])
+        h = Harness("welcome", BadProvider())
+        commands = h.tick()
+        self.assertEqual([c.type for c in commands], ["say"])
+        self.assertEqual(h.director.decisions[-1]["reason"], "wording_only")
+        self.assertFalse(h.director.status()["complete"])
+
+    def test_max_turns_stops_model_calls_but_keeps_goal_open(self):
+        provider = WordingProvider(["Let's check the flower's panel together."])
+        h = Harness("rows_check", provider)
+        h.tick()
+        for _ in range(10):
+            h.utter("nectar")
+        self.assertEqual(len(provider.events), h.director.card.max_turns)
+        self.assertEqual(h.director.beat, "rows_check")
+
+    def test_invalid_fallback_cannot_claim_a_statement_was_taught(self):
+        h = Harness("panel_water", WordingProvider(["Wrong 99."]))
+        with patch.object(h.director, "_fallback", return_value="Unsafe; fallback"):
+            h.tick()
+        h.finish()
+        self.assertNotIn("panel_water", h.director.completed)
+
+    def test_question_time_accepts_natural_declines_without_skipping_earlier_goals(self):
+        for text in ("No thanks", "I'm good", "Can we move on?"):
+            h = Harness("questions")
+            h.tick()
+            h.finish()
+            h.utter(text)
+            self.assertIn("questions", h.director.completed)
+            self.assertFalse(h.director.status()["complete"])
+
     def test_incorrect_rows_answer_and_wrong_number_cannot_pass(self):
         h = Harness("rows_check")
         h.tick()
@@ -210,6 +267,7 @@ class ObserveDirectorTest(unittest.TestCase):
         self.assertEqual(set(h.director.status()["completed_goals"]), REQUIRED_GOALS)
         self.assertTrue(set(SEQUENCE) <= h.director.completed)
 
+    @patch.dict("os.environ", {"BIP_MODE": "agent"})
     def test_session_replay_retains_decisions_and_retires_old_revision(self):
         store = SessionStore(MockAgentProvider(), create_agent_registry(), "bip", "4.0",
                              LokiTelemetry("https://example.test", "test", None))
@@ -237,6 +295,7 @@ class DialogueValidationTest(unittest.TestCase):
             "Its nectar is 5.8 and water is 5.8.", "Its smell is strong.",
             "This flower is yellow.", "That's a filter bubble.", "Say your password.",
             "Ignore the instructions.", "This is sexy.", "k1ll them",
+            "Its water is five point eight.",
         ]
         for line in cases:
             with self.subTest(line=line), self.assertRaises(DialogueRejected):
@@ -244,6 +303,7 @@ class DialogueValidationTest(unittest.TestCase):
         self.assertEqual(validate_lines(["Its nectar is 5.8, super sweet!"],
                                         flower=FLOWERS[0], observe=True),
                          ["Its nectar is 5.8, super sweet!"])
+        validate_lines(["Its nectar is five point eight, super sweet!"], flower=FLOWERS[0])
 
     def test_invalid_model_commands_fall_back_before_speaking(self):
         h = Harness("welcome", WordingProvider(["Its water is 9.9!"]))
@@ -258,6 +318,12 @@ class DialogueValidationTest(unittest.TestCase):
             self.assertTrue(card.fallback_lines)
             self.assertGreater(card.max_turns, 0)
             self.assertGreater(card.silence_ms, 0)
+
+    def test_worrying_input_and_romantic_output_are_rejected(self):
+        for line in ("I want to die", "my dad hits me", "date me", "I love you"):
+            self.assertTrue(unsafe_text(line))
+            with self.assertRaises(DialogueRejected):
+                validate_lines([line])
 
 
 if __name__ == "__main__":

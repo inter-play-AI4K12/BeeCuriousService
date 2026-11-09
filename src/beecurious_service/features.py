@@ -22,6 +22,11 @@ from functools import lru_cache
 _FALSEY = {"false", "0", "no", "off", ""}
 
 
+def observe_director_enabled() -> bool:
+    """BIP_MODE=agent currently converts Observe only, matching the Fabric switch."""
+    return os.getenv("BIP_MODE", "scripted").strip().lower() == "agent"
+
+
 def _flag(key: str, default: bool = True) -> bool:
     """Read a boolean BIP_* toggle from the environment (default on)."""
     value = os.getenv(key)
