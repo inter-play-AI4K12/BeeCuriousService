@@ -5,7 +5,6 @@ from dataclasses import replace
 from beecurious_service import activities
 from beecurious_service.agents.registry import create_agent_registry
 from beecurious_service.features import BipFeatures
-from beecurious_service.goals import EXTRA_LINES, OBSERVE_CARDS
 
 
 ALL_ON = BipFeatures(
@@ -30,7 +29,7 @@ def _asks(topic: str) -> list[str]:
 
 # Every beat the Java activity states emit, per activity. Keep in sync with the mod.
 JAVA_BEATS = {
-    "intro": ["hello", "ask_name", "ask_name_nudge_0", "ask_name_nudge_1", "purpose_garden",
+    "intro": ["hello", "encourage", "purpose_garden",
               "purpose_apps", "purpose_goal", "plan", "questions", "go"],
     "observe": ["hello", "hello_nudge_0", "hello_nudge_1", "welcome", "show_flower", "point_at",
                 "point_nudge_0", "point_nudge_1", "panel_found", "panel_color", "panel_smell",
@@ -38,7 +37,8 @@ JAVA_BEATS = {
                 "explore_ask", "explore_suggest_0", "explore_suggest_1", "explore_different",
                 "different_suggest_0", "different_suggest_1", "questions",
                 "questions_more", "wrap", "next_tease"],
-    "pollinate": ["hello", "hello_nudge_0", "hello_nudge_1", "welcome", "recap", "teach_point",
+    "pollinate": ["demo_flower", "demo_stats", "demo_finish",
+                  "hello", "hello_nudge_0", "hello_nudge_1", "welcome", "recap", "teach_point",
                   "teach_point_nudge_0", "teach_point_nudge_1", "teach_slot", "teach_click",
                   "pollinate_reminder_0", "pollinate_reminder_1", "first_pollinated",
                   "hive_moved", "buds", "numbers", "circle", "pollen", "new_flowers", "wither",
@@ -70,11 +70,6 @@ JAVA_BEATS = {
 
 
 def _spoken_lines():
-    for name, line in EXTRA_LINES.items():
-        yield f"observe/director/{name}", line
-    for name, card in OBSERVE_CARDS.items():
-        for line in card.fallback_lines:
-            yield f"observe/goal/{name}", line
     for activity, table in activities.ACTIVITIES.items():
         for name, beat in table.items():
             for line in (beat.say_before, beat.say):

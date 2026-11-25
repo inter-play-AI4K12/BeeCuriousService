@@ -11,8 +11,6 @@ from beecurious_service.agents.registry import AgentProfileRegistry
 from beecurious_service.models import AgentCommand
 from beecurious_service.providers import AgentProvider
 from beecurious_service.telemetry import LokiTelemetry, TelemetryEvent
-from beecurious_service.dialogue_validation import DialogueRejected, safe_name, unsafe_text, validate_lines
-from beecurious_service.observe_director import ObserveDirector
 
 
 LOG = logging.getLogger(__name__)
@@ -61,6 +59,7 @@ class PositionSample:
 class TrackedCommand:
     command: AgentCommand
     state: str = "issued"
+    log_metadata: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -94,9 +93,6 @@ class AgentSession:
     # Activity of the most recent activity_beat (e.g. "observe", "pollinate", "recommend"); lets
     # activity-aware profiles change stance per activity within one carried session.
     current_activity: str | None = None
-    observe_director: ObserveDirector | None = None
-    player_name: str | None = None
-    expecting_name: bool = False
     lock: Lock = field(default_factory=Lock, repr=False)
 
     @property
@@ -116,9 +112,6 @@ class AgentSession:
             raise ValueError("event.event_type must be a string")
         event_type = event_type.lower()
         event["event_type"] = event_type
-        if event_type == "chat" and self.expecting_name:
-            self.player_name = safe_name(str(event.get("message", ""))) or self.player_name
-            self.expecting_name = False
         LOG.info(
             "Handling event session=%s profile=%s event_type=%s",
             self.session_id,
@@ -157,9 +150,11 @@ class AgentSession:
             with self.lock:
                 result = self._generate(
                     self._instructions(event_type, context),
-                    event,
+                    {key: value for key, value in event.items() if key != "log_input_id"},
                 )
-                commands = self._issue_commands(result.commands)
+                commands = self._issue_commands(result.commands, origin="model",
+                                                input_id=str(event.get("log_input_id", "")),
+                                                interaction_id=interaction_id)
         except Exception as exc:
             self._emit(
                 "agent_event_failed",
@@ -194,36 +189,6 @@ class AgentSession:
         with self.lock:
             self._record_snapshot(snapshot)
             failed_ids = self._reconcile_execution(execution)
-            observe = snapshot.get("observe")
-            if self.profile.profile_id == "bip@4.0" and isinstance(observe, dict):
-                from beecurious_service.features import observe_director_enabled
-                if not observe_director_enabled():
-                    raise ValueError("Observe mode mismatch: enable BIP_MODE=agent in both processes")
-                self.current_activity = "observe"
-                run_id = observe.get("stage_run_id")
-                if not isinstance(run_id, str) or not run_id:
-                    raise ValueError("observe.stage_run_id is required")
-                if not self.observe_director or self.observe_director.run_id != run_id:
-                    self.observe_director = ObserveDirector(
-                        run_id, name=self.player_name, introduced=bool(observe.get("introduced", True)))
-                director = self.observe_director
-                # Retire obsolete commands so heartbeat retries cannot resurrect cancelled speech.
-                for tracked in self.commands.values():
-                    c = tracked.command
-                    if c.stage_run_id and (
-                        c.stage_run_id != run_id or c.director_revision != observe.get("revision")
-                    ):
-                        tracked.state = "failed"
-                decision_start = len(director.decisions)
-                generated = director.update(snapshot, self.provider)
-                self._issue_commands(generated)
-                self.player_name = director.name or self.player_name
-                for decision in director.decisions[decision_start:]:
-                    self._emit("observe_decision", None, decision)
-                # Keep a bounded replay window; consented telemetry retains the full transcript.
-                director.decisions[:] = director.decisions[-200:]
-                return {"commands": self._outstanding_commands(execution),
-                        "observe": director.status()}
             new_commands: list[dict[str, Any]] = []
             if self.profile.stationary_check:
                 new_commands = self._stationary_player_commands()
@@ -351,7 +316,8 @@ class AgentSession:
             if beat.give_clocks:
                 # Sequenced last so the items land exactly when Bip finishes the spoken hand-off.
                 improv_commands.append(AgentCommand("give_clocks", []))
-            return self._issue_commands(improv_commands)
+            return self._issue_commands(improv_commands, origin="model", activity=activity, beat=beat_name,
+                                        input_id=str(details.get("log_input_id", "")))
 
         # Scripted (or improv fallback when llm_improv is off).
         # Order: look_at -> say_before ("Oh no!") -> fly over -> say -> give_clocks (if any).
@@ -375,7 +341,8 @@ class AgentSession:
             self._record_scripted_line(say)
         if beat.give_clocks:
             commands.append(AgentCommand("give_clocks", []))
-        return self._issue_commands(commands) if commands else []
+        return self._issue_commands(commands, origin="scripted", activity=activity, beat=beat_name,
+                                    input_id=str(details.get("log_input_id", ""))) if commands else []
 
     @staticmethod
     def _fill(text: str | None, details: dict[str, Any]) -> str | None:
@@ -515,7 +482,7 @@ class AgentSession:
                     "say",
                     ["You've been still a while. Want to explore somewhere new?"],
                 )
-            ]
+            ], origin="scripted", beat="stationary_nudge"
         )
 
     def _is_stationary_for_window(self) -> bool:
@@ -546,28 +513,12 @@ class AgentSession:
         actually heard, then cleared (they are now part of the response chain). Also advances the
         response-chain pointer. On failure the pending lines are kept for the next attempt.
         """
-        # Also gate legacy chat/improv output. Observe has its stricter card-aware
-        # validator and bounded wording call; no model text bypasses a speech gate.
-        if unsafe_text(str(event.get("message", ""))):
-            from beecurious_service.providers import ProviderResult
-            LOG.warning("Unsafe input redirected session=%s", self.session_id)
-            return ProviderResult([AgentCommand("say", ["Let's keep exploring the garden together."])],
-                                  model="safety-fallback")
         result = self.provider.generate(
             instructions=instructions,
             event=event,
             previous_response_id=self.previous_response_id,
             prior_assistant_lines=list(self.scripted_lines_pending) or None,
         )
-        try:
-            spoken = [c.args[0] for c in result.commands if c.type == "say" and len(c.args) == 1]
-            if spoken:
-                validate_lines(spoken)
-        except DialogueRejected as exc:
-            from beecurious_service.providers import ProviderResult
-            self._emit("dialogue_rejected", None, {"reason": str(exc)})
-            return ProviderResult([AgentCommand("say", ["Let's check the garden together."])],
-                                  model="validator-fallback")
         self.scripted_lines_pending.clear()
         self.previous_response_id = result.response_id
         return result
@@ -576,8 +527,6 @@ class AgentSession:
         """Remember a verbatim line Bip just spoke without the model, for the next call's memory."""
         if not text:
             return
-        if "name?" in text.lower() or "should i call you?" in text.lower():
-            self.expecting_name = True
         from beecurious_service.features import get_features
 
         if not get_features().scripted_memory:
@@ -589,6 +538,7 @@ class AgentSession:
     def _issue_commands(
         self,
         commands: list[AgentCommand],
+        *, origin: str = "model", **metadata: str,
     ) -> list[dict[str, Any]]:
         issued: list[dict[str, Any]] = []
         for command in commands:
@@ -596,11 +546,17 @@ class AgentSession:
             command_id = identified.command_id
             if command_id is None:
                 raise AssertionError("issued command is missing command_id")
-            self.commands[command_id] = TrackedCommand(identified)
+            self.commands[command_id] = TrackedCommand(identified, log_metadata={"origin": origin, **metadata})
             self.command_order.append(command_id)
-            issued.append(identified.to_dict())
+            issued.append(self._wire_command(command_id))
         self._trim_command_history()
         return issued
+
+    def _wire_command(self, command_id: str) -> dict[str, Any]:
+        tracked = self.commands[command_id]
+        result = tracked.command.to_dict()
+        result["_log"] = dict(tracked.log_metadata)
+        return result
 
     def _outstanding_commands(
         self,
@@ -615,7 +571,7 @@ class AgentSession:
         )
         acknowledged = queued | ({current} if current else set())
         return [
-            self.commands[command_id].command.to_dict()
+            self._wire_command(command_id)
             for command_id in self.command_order
             if command_id in self.commands
             and self.commands[command_id].state == "issued"

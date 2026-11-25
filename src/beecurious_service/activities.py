@@ -12,8 +12,9 @@ This module owns what Bip actually does for each beat. Every beat is one of two 
 * **improv** — an instruction handed to the LLM so Bip phrases it himself (with a scripted ``say``
   fallback used when ``BIP_LLM_IMPROV`` is off).
 
-Activities, in tutorial order: ``intro`` -> ``observe`` (game 1) -> ``pollinate`` (game 2) ->
-``recommend`` (game 3) -> ``diversify`` (game 4) -> ``actual`` (game 5, the real game). ``flow``
+Activities, in tutorial order: ``intro`` -> ``pollinate`` (short flower demo + pollination) ->
+``recommend`` -> ``diversify`` -> ``actual`` (the real game). ``observe`` is retained for legacy
+compatibility, but is no longer part of the tutorial or replay menu. ``flow``
 holds the lines between stages (portals, the post-tutorial menu, the base-1 restart item).
 
 Placeholders: any ``{key}`` in a line is filled from the beat details Java sends (unknown keys are
@@ -30,15 +31,25 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Beat:
-    say: str | None = None            # verbatim line; also the fallback when improv is off
-    say_before: str | None = None     # spoken BEFORE the fly_to (e.g. "Oh no!" then fly over)
+    say: str | None = None  # verbatim line; also the fallback when improv is off
+    say_before: str | None = (
+        None  # spoken BEFORE the fly_to (e.g. "Oh no!" then fly over)
+    )
     fly_to: tuple[str, ...] | None = None
-    improv: str | None = None         # LLM instruction, used when BIP_LLM_IMPROV is on
-    requires: str | None = None       # feature-flag name; beat is skipped when that flag is off
-    give_clocks: bool = False         # append a give_clocks command AFTER the say (synced hand-off)
-    scripted_only: bool = False       # always use the instant scripted line (skip the LLM) — for
-                                      # quick-feedback beats where a 3-4s "thinking" pause feels broken
-    look_before: bool = False         # turn to face the fly_to target before speaking, then fly over
+    improv: str | None = None  # LLM instruction, used when BIP_LLM_IMPROV is on
+    requires: str | None = (
+        None  # feature-flag name; beat is skipped when that flag is off
+    )
+    give_clocks: bool = (
+        False  # append a give_clocks command AFTER the say (synced hand-off)
+    )
+    scripted_only: bool = (
+        False  # always use the instant scripted line (skip the LLM) — for
+    )
+    # quick-feedback beats where a 3-4s "thinking" pause feels broken
+    look_before: bool = (
+        False  # turn to face the fly_to target before speaking, then fly over
+    )
 
 
 def _say(line: str, *, fly_to: tuple[str, ...] | None = None) -> Beat:
@@ -61,16 +72,23 @@ _CLOCK_HANDOFF = Beat(
 # Says what the whole game is for before any stage starts, and trades names.
 
 _INTRO: dict[str, Beat] = {
-    "hello": _say("Hey there! I'm Bip Buzzley, and this is the magic garden.",
-                  fly_to=("player",)),
-    "ask_name": _say("What's your name?"),
-    "ask_name_nudge_0": _say("So, what should I call you?"),
-    "ask_name_nudge_1": _say("You can type your name in chat, I'm all ears."),
-    "purpose_garden": _say("This garden is special. It grows flowers based on what you pick."),
-    "purpose_apps": _say("Kinda like how YouTube or TikTok pick videos for you."),
-    "purpose_goal": _say("We'll find out how that works, and how to stay in charge of it."),
-    "plan": _say("First we explore, then pollinate, then crack the garden's secret, then save it!"),
-    "questions": _say("Any questions before we start? Just type in chat."),
+    "hello": _say(
+        "Hey there! I'm Bip Buzzley, and this is the magic garden.", fly_to=("player",)
+    ),
+    "purpose_garden": _say(
+        "Do you know that this garden is special? It grows flowers based on what you pick!"
+    ),
+    "purpose_apps": _say(
+        "Kinda like how YouTube or TikTok show more of the videos that you like."
+    ),
+    "purpose_goal": _say(
+        "Today, we will find out how that works, and how to stay in charge of it."
+    ),
+    "plan": _say(
+        "First, I'll show you a flower, then we'll pollinate and crack the garden's secret!"
+    ),
+    "questions": _say("Are you ready?"),
+    "encourage": _say("Aw, let's take a deep breath. It's gonna be really fun!"),
     "go": _say("Alright, let's go!"),
 }
 
@@ -90,34 +108,60 @@ _OBSERVE: dict[str, Beat] = {
     "hello": _say("Hi, I'm Bip Buzzley! What's your name?", fly_to=("player",)),
     "hello_nudge_0": _say("So, what should I call you?"),
     "hello_nudge_1": _say("You can type your name in chat, I'm all ears."),
-
     "welcome": _say("Stage one! Let's get to know the flowers in this garden."),
-    "show_flower": _say("See this one? Every flower here has its own secret info.",
-                        fly_to=("flower", "@id")),
-    "point_at": _say("Point your crosshair at a flower and look at the right side of your screen."),
-    "point_nudge_0": _say("Just aim right at a flower, like this one by me.",
-                          fly_to=("flower", "@id")),
-    "point_nudge_1": _say("Look straight at any flower. Its info pops up on the right."),
+    "show_flower": _say(
+        "See this one? Every flower here has its own secret info.",
+        fly_to=("flower", "@id"),
+    ),
+    "point_at": _say(
+        "Point your crosshair at the flower and look at the right side of your screen."
+    ),
+    "point_nudge_0": _say(
+        "Just aim right at a flower, like this one by me.", fly_to=("flower", "@id")
+    ),
+    "point_nudge_1": _say(
+        "Look straight at any flower. Its info pops up on the right."
+    ),
     "panel_found": _say("That's the data panel! It's like the flower's ID card."),
     "panel_color": _say("Color is a number for its shade. This one's {color}."),
-    "panel_smell": _say("Smell strength is how strong it smells. This one's is {smell_word}."),
-    "panel_nectar": _say("Nectar sweetness is how sweet it is for bees. This one's {nectar_word}."),
-    "panel_water": _say("Water needed is how thirsty it is. It needs {water_word} water."),
-    "panel_sun": _say("Sunlight is how much sun it likes. That one's about the same everywhere."),
+    "panel_smell": _say(
+        "Smell strength is how strong it smells. This one's is {smell_word}."
+    ),
+    "panel_nectar": _say(
+        "Nectar sweetness is how sweet it is for bees. This one's {nectar_word}."
+    ),
+    "panel_water": _say(
+        "Water needed is how thirsty it is. It needs {water_word} water."
+    ),
+    "panel_sun": _say(
+        "Sunlight is how much sun it likes. That one's about the same everywhere."
+    ),
     "panel_number": _say("And the flower number is just its name tag."),
-    "panel_meaning": _say("Every flower has its own mix of numbers. That's what makes it unique."),
-
-    "explore_ask": _say("Now go find a flower that looks interesting to you. Point at it and "
-                        "tell me!"),
-    "explore_suggest_0": _say("Psst, what about this {color} one? Its {trait_label} is "
-                              "{trait_word}.", fly_to=("flower", "@id")),
-    "explore_suggest_1": _say("Ooh, or this {color} one over here. Its {trait_label} is "
-                              "{trait_word}.", fly_to=("flower", "@id")),
-    "explore_different": _say("Now can you find one that's totally different from that one?"),
-    "different_suggest_0": _say("Hmm, this {color} one is pretty different. Check its numbers.",
-                                fly_to=("flower", "@id")),
-    "different_suggest_1": _say("Or look at this {color} one. Compare its panel to your first "
-                                "pick.", fly_to=("flower", "@id")),
+    "panel_meaning": _say(
+        "Every flower has its own mix of numbers. That's what makes it unique."
+    ),
+    "explore_ask": _say(
+        "Now go find a flower that looks interesting to you. Point at it and tell me!"
+    ),
+    "explore_suggest_0": _say(
+        "Psst, what about this {color} one? Its {trait_label} is {trait_word}.",
+        fly_to=("flower", "@id"),
+    ),
+    "explore_suggest_1": _say(
+        "Ooh, or this {color} one over here. Its {trait_label} is {trait_word}.",
+        fly_to=("flower", "@id"),
+    ),
+    "explore_different": _say(
+        "Now can you find one that's totally different from that one?"
+    ),
+    "different_suggest_0": _say(
+        "Hmm, this {color} one is pretty different. Check its numbers.",
+        fly_to=("flower", "@id"),
+    ),
+    "different_suggest_1": _say(
+        "Or look at this {color} one. Compare its panel to your first pick.",
+        fly_to=("flower", "@id"),
+    ),
     "questions": _say("Any questions about the flowers? Ask me anything."),
     "questions_more": _say("Anything else you're curious about?"),
     "wrap": _say("Awesome, now you know what's in the garden."),
@@ -134,32 +178,53 @@ _OBSERVE: dict[str, Beat] = {
 # Detail keys: flower_id (fly_to target), color (a suggested flower's color name).
 
 _POLLINATE: dict[str, Beat] = {
+    "demo_flower": _say("Come look at this flower!", fly_to=("flower", "@id")),
+    "demo_stats": _say(
+        "This flower's ID is {flower_id}. Each flower has stats like color, smell, and nectar sweetness."
+    ),
+    "demo_finish": _say(
+        "Point at any flower to see its information. Now let's pollinate!"
+    ),
     "hello": _say("Hi, I'm Bip Buzzley! What's your name?", fly_to=("player",)),
     "hello_nudge_0": _say("So, what should I call you?"),
     "hello_nudge_1": _say("You can type your name in chat, I'm all ears."),
-
-    "welcome": _say("Stage two! You already know how to read a flower's data panel.",
-                    fly_to=("player",)),
+    "welcome": _say(
+        "Let's look at a flower, then try pollinating it!",
+        fly_to=("player",),
+    ),
     "recap": _say("Now let's do what bees do best. Pollinate!"),
-    "teach_point": _say("Watch me. First, point your crosshair at a flower, like this {color} one.",
-                        fly_to=("flower", "@id")),
+    "teach_point": _say(
+        "Watch me. First, point your crosshair at a flower, like this {color} one.",
+        fly_to=("flower", "@id"),
+    ),
     "teach_point_nudge_0": _say("Aim right at a flower so its data panel pops up."),
-    "teach_point_nudge_1": _say("Just look at this flower by me.", fly_to=("flower", "@id")),
+    "teach_point_nudge_1": _say(
+        "Just look at this flower by me.", fly_to=("flower", "@id")
+    ),
     "teach_slot": _say("See the little hive in slot five? Press 5 to hold it."),
     "teach_click": _say("Now, holding the hive, right-click the flower!"),
-    "pollinate_reminder_0": _say("Hold the hive from slot five and right-click any flower."),
-    "pollinate_reminder_1": _say("Pick any flower you like and right-click it with the hive."),
-
+    "pollinate_reminder_0": _say(
+        "Hold the hive from slot five and right-click any flower."
+    ),
+    "pollinate_reminder_1": _say(
+        "Pick any flower you like and right-click it with the hive."
+    ),
     # First pollination, narrated in the order things actually happen on screen.
     "first_pollinated": _say("You did it! Now watch the big beehive."),
-    "hive_moved": _say("See? The hive flew over toward your flower.", fly_to=("beehive",)),
+    "hive_moved": _say(
+        "See? The hive flew over toward your flower.", fly_to=("beehive",)
+    ),
     "buds": _say("Look, baby buds popped up around it!", fly_to=("flower", "@id")),
     "numbers": _say("Each bud got a number. Number one is the hive's top pick."),
     "circle": _say("And that glowing circle shows where buds are allowed to grow."),
-    "pollen": _say("See the pollen flying into the hive? It's gathering them up.",
-                   fly_to=("beehive",)),
-    "new_flowers": _say("Whoa, the top buds bloomed! They look a lot like your flower.",
-                        fly_to=("flower", "@id")),
+    "pollen": _say(
+        "See the pollen flying into the hive? It's gathering them up.",
+        fly_to=("beehive",),
+    ),
+    "new_flowers": _say(
+        "Whoa, the top buds bloomed! They look a lot like your flower.",
+        fly_to=("flower", "@id"),
+    ),
     "wither": Beat(
         say_before="Uh oh, look over there.",
         fly_to=("flower", "@id"),
@@ -171,29 +236,32 @@ _POLLINATE: dict[str, Beat] = {
     "why_dead_nudge_0": _say("Any ideas? Look at where it was."),
     "why_dead_nudge_1": _say(_NUDGE_GUESS),
     "why_dead_hint": _say("Keep an eye on which flowers fade. It's a big clue."),
-    "diversity_intro": _say("See the bar at the top of your screen? That's the diversity score."),
-    "diversity_meaning": _say("It shows how many different kinds of flowers the garden has."),
+    "diversity_intro": _say(
+        "See the bar at the top of your screen? That's the diversity score."
+    ),
+    "diversity_meaning": _say(
+        "It shows how many different kinds of flowers the garden has."
+    ),
     "diversity_dropped": _say("And it just went down a little. Hmm..."),
     "clock_handoff": _CLOCK_HANDOFF,
     "clock_handoff_no_reply": _CLOCK_HANDOFF,
     "try_clocks": _say("Try rewinding to see how the garden looked before."),
     "again": _say("Okay, let's pollinate another flower and see what happens."),
-
     # Round 2 and later.
     "again_pick": _say("Try a flower that looks totally different this time."),
     "buds_again": _say("More buds! Check out their numbers.", fly_to=("flower", "@id")),
-    "new_flowers_again": _say("Hmm, the new ones look a lot like what you picked before.",
-                              fly_to=("flower", "@id")),
+    "new_flowers_again": _say(
+        "Hmm, the new ones look a lot like what you picked before.",
+        fly_to=("flower", "@id"),
+    ),
     "diversity_check": _say("Check the diversity score. It keeps dropping..."),
     "keep_going_0": _say("Keep going, let's see where this goes."),
     "keep_going_1": _say("Pollinate another one. Watch the score."),
-
     # Game-level reactions (emitted by BeetrapStateManager).
     "time_travel": _say("See? The garden had way more kinds of flowers before."),
-    "diversity_dropped_again": _say("Uh oh, the colors are fading again..."),
-
+    "diversity_dropped_again": _say("Uh oh..., the colors are fading again..."),
     # The garden's diversity fell below half: wrap up and bridge to game 3.
-    "garden_died": _say("Uh oh, so many kinds of flowers are gone."),
+    "garden_died": _say("Uh oh..., so many kinds of flowers are gone."),
     "diversity_end": _say("The diversity score dropped a ton!"),
     "bridge": _say("Why did that happen? I'll show you in the next stage."),
     "lets_go": _say("Let's go!"),
@@ -212,36 +280,50 @@ _POLLINATE: dict[str, Beat] = {
 
 _RECOMMEND: dict[str, Beat] = {
     # --- Opening: get the player to the beehive
-    "intro": _say("Hi, I'm Bip Buzzley! Wanna find out how this garden picks its flowers?"),
-    "intro_returning": _say("Stage three! Remember how the flowers faded? Let's crack the secret."),
+    "intro": _say(
+        "Hi, I'm Bip Buzzley! Wanna find out how this garden picks its flowers?"
+    ),
+    "intro_returning": _say(
+        "Remember how the flowers faded? Let's crack the secret."
+    ),
     "find_hive": _say("Come check out the beehive with me!", fly_to=("beehive",)),
     "find_hive_nudge_0": _say("It's over here, by me!"),
     "find_hive_nudge_1": _say("Over here! Just point at the beehive."),
-
     # --- At the hive: what do distances between flowers mean?
-    "distance_ask": _say("Look around. Why do you think some flowers are close together?"),
+    "distance_ask": _say(
+        "Look around. Why do you think some flowers are close together?"
+    ),
     "distance_nudge_0": _say("Any guesses? Check two neighbors on the data panel."),
     "distance_nudge_1": _say(_NUDGE_GUESS),
-    "distance_explain": _say("Flowers with similar numbers on the data panel grow close together!"),
+    "distance_explain": _say(
+        "Flowers with similar numbers on the data panel grow close together!"
+    ),
     "go_pollinate": _say("Okay, now pick a flower you like and pollinate it."),
     "pollinate_reminder_0": _say("Which one's your favorite? Try pollinating it!"),
-    "pollinate_reminder_1": _say("Pick any flower and pollinate it. Let's see what happens!"),
-
+    "pollinate_reminder_1": _say(
+        "Pick any flower and pollinate it. Let's see what happens!"
+    ),
     # --- Round 1: the bud numbers, then what goes into the hive
-    "numbers_ask": _say("Remember the numbers on the buds? What do you think they rank?",
-                        fly_to=("flower", "@id")),
+    "numbers_ask": _say(
+        "Remember the numbers on the buds? What do you think they rank?",
+        fly_to=("flower", "@id"),
+    ),
     "numbers_nudge_0": _say("What do you think the numbers are counting?"),
     "numbers_nudge_1": _say(_NUDGE_GUESS),
-    "numbers_explain": _say("They rank how close each bud is to your hive. Number one's the "
-                            "closest!"),
-    "hive_ask": _say("See the pollen flying into the hive? What do you think it's collecting?",
-                     fly_to=("beehive",)),
+    "numbers_explain": _say(
+        "They rank how close each bud is to your hive. Number one's the closest!"
+    ),
+    "hive_ask": _say(
+        "See the pollen flying into the hive? What do you think it's collecting?",
+        fly_to=("beehive",),
+    ),
     "hive_nudge_0": _say("What's the hive gathering, you think?"),
     "hive_nudge_1": _say(_NUDGE_GUESS),
-    "hive_explain": _say("The flowers you pollinate! The hive's learning what you like."),
+    "hive_explain": _say(
+        "The flowers you pollinate! The hive's learning what you like."
+    ),
     "clock_handoff": _CLOCK_HANDOFF,
     "clock_handoff_no_reply": _CLOCK_HANDOFF,
-
     # --- Round 2: the pollen circle, then why flowers wither
     "circle_ask": _say("See that glowing circle again? What do you think it's for?"),
     "circle_nudge_0": _say("What happens inside that circle, you think?"),
@@ -257,43 +339,57 @@ _RECOMMEND: dict[str, Beat] = {
     "wither_nudge_0": _say("Was it close to your hive, or far away?"),
     "wither_nudge_1": _say(_NUDGE_GUESS),
     "wither_explain": _say("It was way far from what you like, so it faded."),
-
     # --- Later rounds and game-level reactions (emitted by BeetrapStateManager)
-    "new_flowers": _say("Look, more flowers just like the ones you picked.",
-                        fly_to=("flower", "@id")),
-    "time_travel": _say("See? It had way more kinds of flowers before. Why do you think it "
-                        "changed?"),
+    "new_flowers": _say(
+        "Look, more flowers just like the ones you picked.", fly_to=("flower", "@id")
+    ),
+    "time_travel": _say(
+        "See? It had way more kinds of flowers before. Why do you think it changed?"
+    ),
     "diversity_dropped_again": _say("Uh oh, the colors are fading again..."),
-
     # --- Round 3: Bip-led multiple-choice check
     "quiz_intro": _say("Quick quiz time! Let's see what we figured out."),
     "quiz_q_user_profile": _say("So, what goes into the beehive?"),
     "quiz_q_flower_buds_on_ground": _say("What do the buds on the ground stand for?"),
-    "quiz_q_numbers_above_flower_buds": _say("What do the numbers above the buds mean?"),
+    "quiz_q_numbers_above_flower_buds": _say(
+        "What do the numbers above the buds mean?"
+    ),
     "quiz_q_pollen_circle": _say("And what's that pollen circle for?"),
-    "quiz_q_flowers_located_in_garden": _say("Last one! How are the flowers arranged in the "
-                                             "garden?"),
+    "quiz_q_flowers_located_in_garden": _say(
+        "Last one! How are the flowers arranged in the garden?"
+    ),
     "quiz_right_0": _say("Yes! You got it."),
     "quiz_right_1": _say("Yep, exactly right!"),
     "quiz_right_2": _say("Nailed it!"),
     "quiz_wrong_user_profile": _say("Close! It's actually the flowers you pollinated."),
-    "quiz_wrong_flower_buds_on_ground": _say("Not quite. They're the flowers that could grow "
-                                             "next."),
-    "quiz_wrong_numbers_above_flower_buds": _say("Almost! They rank how close each bud is to your "
-                                                 "hive."),
-    "quiz_wrong_pollen_circle": _say("Not quite. It's where new flowers are allowed to grow."),
-    "quiz_wrong_flowers_located_in_garden": _say("Close! Flowers that are alike in lots of ways "
-                                                 "sit together."),
-
+    "quiz_wrong_flower_buds_on_ground": _say(
+        "Not quite. They're the flowers that could grow next."
+    ),
+    "quiz_wrong_numbers_above_flower_buds": _say(
+        "Almost! They rank how close each bud is to your hive."
+    ),
+    "quiz_wrong_pollen_circle": _say(
+        "Not quite. It's where new flowers are allowed to grow."
+    ),
+    "quiz_wrong_flowers_located_in_garden": _say(
+        "Close! Flowers that are alike in lots of ways sit together."
+    ),
     # --- Ending: the garden lost its colors
     "wrap_ask": _say("So... why do you think the garden lost its colors?"),
     "wrap_nudge_0": _say("What do you think made the colors fade?"),
     "wrap_nudge_1": _say(_NUDGE_GUESS),
-    "wrap_reveal": _say("Your hive is kinda like your profile. It remembers what you pick."),
-    "wrap_recommender": _say("So the garden keeps showing you more of the same. That's a "
-                             "recommender system!"),
-    "wrap_bubble": _say("Getting stuck with only the same stuff is called a filter bubble."),
-    "complete": _say("You cracked the secret! Next, let's figure out how to save the garden."),
+    "wrap_reveal": _say(
+        "Your hive is kinda like your profile. It remembers what you pick."
+    ),
+    "wrap_recommender": _say(
+        "So the garden keeps showing you more of the same. That's a recommender system!"
+    ),
+    "wrap_bubble": _say(
+        "Getting stuck with only the same stuff is called a filter bubble."
+    ),
+    "complete": _say(
+        "You cracked the secret! Next, let's figure out how to save the garden."
+    ),
 }
 
 
@@ -309,21 +405,29 @@ _DIVERSIFY: dict[str, Beat] = {
     "hello": _say("Hi, I'm Bip Buzzley! What's your name?", fly_to=("player",)),
     "hello_nudge_0": _say("So, what should I call you?"),
     "hello_nudge_1": _say("You can type your name in chat, I'm all ears."),
-
-    "welcome": _say("Last stage! This garden's already stuck in a bubble.", fly_to=("player",)),
-    "look": _say("Look around. These flowers are all kinda the same.", fly_to=("beehive",)),
+    "welcome": _say(
+        "Last stage! This garden's already stuck in a bubble.", fly_to=("player",)
+    ),
+    "look": _say(
+        "Look around. These flowers are all kinda the same.", fly_to=("beehive",)
+    ),
     "recall": _say("Remember, the hive keeps picking flowers close to what you like."),
     "goal": _say("Our mission is to get the diversity score above {target}!"),
     "goal_bar": _say("The bar at the top shows how close we are."),
     "hint_circle": _say("Hmm, remember the pollen circle? I bet it's the key."),
     "go": _say("Pollinate any flower and let's experiment."),
     "pollinate_reminder_0": _say("Pick any flower and pollinate it, let's try stuff."),
-    "pollinate_reminder_1": _say("Hold the hive from slot five and right-click a flower."),
-
+    "pollinate_reminder_1": _say(
+        "Hold the hive from slot five and right-click a flower."
+    ),
     # First pollination: grow the circle, then the lever.
-    "press_b": _say("Get close to the glowing circle and press B lots of times.",
-                    fly_to=("beehive",)),
-    "press_b_nudge_0": _say("Stand near the circle, then keep tapping B. Watch it grow!"),
+    "press_b": _say(
+        "Get close to the glowing circle and press B lots of times.",
+        fly_to=("beehive",),
+    ),
+    "press_b_nudge_0": _say(
+        "Stand near the circle, then keep tapping B. Watch it grow!"
+    ),
     "press_b_nudge_1": _say("Keep pressing B, it grows a tiny bit each time."),
     "circle_grew": _say("Whoa, the circle got bigger! More kinds of buds fit in now."),
     "lever_appeared": _say("A lever just popped up over here!", fly_to=("lever",)),
@@ -332,20 +436,24 @@ _DIVERSIFY: dict[str, Beat] = {
     "lever_nudge_1": _say("Right-click the lever to flip it."),
     "lever_on": _say("Now the hive picks buds that are different from what you like!"),
     "lever_off": _say("Oops, that's back to the old way. Flip it again?"),
-
     "bloom_check": _say("Look at the diversity score now!"),
     "why_ask": _say("Why do you think it went up this time?"),
     "why_nudge_0": _say("What did we change from before?"),
     "why_nudge_1": _say(_NUDGE_GUESS),
-    "why_explain": _say("A bigger circle plus picking different flowers breaks the bubble!"),
+    "why_explain": _say(
+        "A bigger circle plus picking different flowers breaks the bubble!"
+    ),
     "keep_going_0": _say("Nice, keep pollinating different flowers."),
     "keep_going_1": _say("Keep it up, we're getting closer."),
     "almost": _say("We're so close to {target}, keep going!"),
     "time_travel": _say("Rewind and compare. See how the mix changed?"),
-    "diversity_dropped_again": _say("Hmm, the score dipped. Try a different kind of flower."),
-
+    "diversity_dropped_again": _say(
+        "Hmm, the score dipped. Try a different kind of flower."
+    ),
     "success": _say("You did it! You broke the bubble and saved the garden."),
-    "lesson": _say("Apps work the same way. Mix up what you watch to keep your feed colorful."),
+    "lesson": _say(
+        "Apps work the same way. Mix up what you watch to keep your feed colorful."
+    ),
     "complete": _say("That's the whole tutorial. You're a garden expert now!"),
 }
 
@@ -354,8 +462,12 @@ _DIVERSIFY: dict[str, Beat] = {
 # After the tutorial. The player leads; Bip cheers, notices and helps when asked.
 
 _ACTUAL: dict[str, Beat] = {
-    "welcome": _say("This is the real garden now. No more training!", fly_to=("player",)),
-    "goal": _say("Pollinate whatever you like, and keep an eye on the diversity score."),
+    "welcome": _say(
+        "This is the real garden now. No more training!", fly_to=("player",)
+    ),
+    "goal": _say(
+        "Pollinate whatever you like, and keep an eye on the diversity score."
+    ),
     "help": _say("I'm right here if you need me. Just ask."),
     "round_react": Beat(
         say="Ooh, let's see what changed this time.",
@@ -374,13 +486,20 @@ _ACTUAL: dict[str, Beat] = {
 
 _FLOW: dict[str, Beat] = {
     # Base 2: a portal opens at the end of each tutorial stage.
-    "portal_open": _say("A portal just opened! Hop in when you're ready for the next stage.",
-                        fly_to=("portal",)),
-    "portal_nudge": _say("The portal's right here whenever you're ready.", fly_to=("portal",)),
-    "tutorial_done": _say("You finished the tutorial! Replay a stage or start the real game."),
+    "portal_open": _say(
+        "A portal just opened! Hop in when you're ready for the next stage.",
+        fly_to=("portal",),
+    ),
+    "portal_nudge": _say(
+        "The portal's right here whenever you're ready.", fly_to=("portal",)
+    ),
+    "tutorial_done": _say(
+        "You finished the tutorial! Replay a stage or start the real game."
+    ),
     # Base 1: the restart item takes the player back to the stage menu.
-    "next_stage_item": _say("When you're ready, use the barrier in slot 7 to pick the next "
-                            "stage."),
+    "next_stage_item": _say(
+        "When you're ready, use the barrier in slot 7 to pick the next stage."
+    ),
 }
 
 

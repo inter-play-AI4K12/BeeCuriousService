@@ -254,10 +254,7 @@ def main() -> None:
         settings.default_agent_id,
         settings.default_agent_version,
     )
-    LOG.info(
-        "Loki telemetry is %s",
-        "enabled" if settings.loki_password else "disabled (LOKI_PASSWORD is not set)",
-    )
+    LOG.info("External Loki logging is disabled; player study logs are recorded locally by Minecraft.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
