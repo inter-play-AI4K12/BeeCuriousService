@@ -100,9 +100,25 @@ in `participant_id`; use the study's pseudonymous participant code.
 - `GET /health`
 - `POST /v1/sessions` with `game_session_id`, `logging_consent`, and optional `participant_id`
 - `POST /v1/sessions/{agent_session_id}/events`
+- `POST /v1/sessions/{agent_session_id}/execution/cancel` with `execution_epoch`
 - `GET /v1/sessions/{agent_session_id}/logs` with optional `event_type`,
   `interaction_id`, `hours`, and `limit` query parameters
 - `DELETE /v1/sessions/{agent_session_id}`
+
+On the repair branches, each Fabric agent instance sends a positive, process-monotonic
+`execution_epoch` at the top level of every event request. The service echoes that integer in
+its response. A greater epoch retires the previous game's commands, snapshots, pending scripted
+lines, and activity state while keeping the committed conversation response chain. Lower epochs
+and requests without an epoch cannot re-enter a session once it is bound to a repaired client.
+Legacy untagged sessions still work until their first tagged event.
+
+The cancellation endpoint retires an epoch without deleting its session or waiting for an active
+model call. Cancellation is idempotent; a delayed cancellation of an older epoch cannot stop a
+newer game. Model work may keep running until its existing timeout, but results from retired
+execution cannot commit commands or advance the conversation response chain. Keep this service
+update paired with the game repair: the repaired client rejects responses without a matching
+integer epoch. This protocol is for restarts inside one Minecraft process; session carry-over
+across different Minecraft processes is not supported by the monotonic counter.
 
 The logs endpoint only accepts an active `agent_session_id`. Returned Loki records must match
 both that agent session and its associated `game_session_id`, preventing the two identifiers from

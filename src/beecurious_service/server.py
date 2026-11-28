@@ -82,6 +82,19 @@ class BeeCuriousRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            session_id = self._execution_cancel_session_id(path)
+            if session_id:
+                session = self.store.get(session_id)
+                if session is None:
+                    self._write_json(HTTPStatus.NOT_FOUND, {"error": "session_not_found"})
+                    return
+                epoch = payload.get("execution_epoch")
+                cancelled = session.cancel_execution(epoch)
+                self._write_json(HTTPStatus.OK, {
+                    "execution_epoch": epoch, "cancelled": cancelled,
+                })
+                return
+
             session_id = self._event_session_id(path)
             if session_id:
                 session = self.store.get(session_id)
@@ -131,6 +144,14 @@ class BeeCuriousRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    @staticmethod
+    def _execution_cancel_session_id(path: str) -> str | None:
+        parts = path.strip("/").split("/")
+        if (len(parts) == 5 and parts[:2] == ["v1", "sessions"]
+                and parts[3:] == ["execution", "cancel"]):
+            return parts[2]
+        return None
 
     @staticmethod
     def _event_session_id(path: str) -> str | None:

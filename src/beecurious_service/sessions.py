@@ -41,6 +41,10 @@ def reactive_event_types() -> set[str]:
     return types
 
 
+class _StaleExecution(Exception):
+    """An event belongs to a game that has already been replaced."""
+
+
 class _SafeFormat(dict):
     """dict for str.format_map that leaves unknown placeholders untouched."""
 
@@ -95,12 +99,95 @@ class AgentSession:
     current_activity: str | None = None
     lock: Lock = field(default_factory=Lock, repr=False)
 
+    # Separate from lock: a restart must invalidate a generation while the provider
+    # is still blocking under the existing serialized event-processing lock.
+    execution_lock: Lock = field(default_factory=Lock, repr=False)
+    execution_epoch: int = 0
+    _execution_retired: bool = field(default=False, repr=False)
+    _state_epoch: int = field(default=0, repr=False)
+    _processing_epoch: int = field(default=0, repr=False)
+
     @property
     def session_id(self) -> str:
         """Backward-compatible alias for the public agent session identifier."""
         return self.agent_session_id
 
     def handle_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Fence game execution independently of retained conversation memory.
+
+        Epochs are process-monotonic positive Java longs. Legacy callers remain
+        supported until a session first receives an epoch; they cannot re-enter
+        that session afterwards. Adoption never waits for an in-flight model call.
+        """
+        epoch = payload.get("execution_epoch", 0)
+        if "execution_epoch" in payload:
+            self._validate_execution_epoch(epoch)
+        event = payload.get("event")
+        event_type = next((v for k, v in event.items() if str(k).lower() == "event_type"), None) if isinstance(event, dict) else None
+        if not isinstance(event_type, str):
+            raise ValueError("event.event_type must be a string")
+        empty = {"commands": []}
+        if epoch:
+            empty["execution_epoch"] = epoch
+        with self.execution_lock:
+            if (epoch < self.execution_epoch
+                    or (epoch == self.execution_epoch and self._execution_retired)):
+                return empty
+            if epoch > self.execution_epoch:
+                self.execution_epoch = epoch
+                self._execution_retired = False
+        with self.lock:
+            with self.execution_lock:
+                if epoch != self.execution_epoch or self._execution_retired:
+                    return empty
+                self._processing_epoch = epoch
+                if epoch != self._state_epoch:
+                    self.commands.clear()
+                    self.command_order.clear()
+                    self.snapshots.clear()
+                    self.positions.clear()
+                    self.stationary_alerted = False
+                    self.current_activity = None
+                    # Uncommitted scripted lines may have been cancelled before
+                    # playback. Keep the previously committed response chain only.
+                    self.scripted_lines_pending.clear()
+                    self._state_epoch = epoch
+            try:
+                result = self._handle_event(payload)
+            except _StaleExecution:
+                return empty
+            with self.execution_lock:
+                if epoch != self.execution_epoch or self._execution_retired:
+                    return empty
+                if epoch:
+                    result["execution_epoch"] = epoch
+                return result
+
+    @staticmethod
+    def _validate_execution_epoch(epoch: object) -> None:
+        if type(epoch) is not int or not 1 <= epoch <= 2**63 - 1:
+            raise ValueError("execution_epoch must be a positive Java long")
+
+    def cancel_execution(self, epoch: object) -> bool:
+        """Retire execution promptly, retaining its committed conversation history.
+
+        No event-processing lock or provider call: even a blocked generation can
+        be fenced. A delayed old cancellation cannot stop a newer game.
+        """
+        self._validate_execution_epoch(epoch)
+        with self.execution_lock:
+            if epoch < self.execution_epoch:
+                return False
+            self.execution_epoch = epoch
+            self._execution_retired = True
+            return True
+
+    def _require_current_execution(self) -> None:
+        # Caller holds execution_lock as well as the event-processing lock.
+        if self._processing_epoch != self.execution_epoch or self._execution_retired:
+            raise _StaleExecution()
+
+    def _handle_event(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Generate commands or process a lightweight agent heartbeat."""
         event = payload.get("event")
         if not isinstance(event, dict):
@@ -147,14 +234,15 @@ class AgentSession:
         )
         started = time.monotonic()
         try:
-            with self.lock:
-                result = self._generate(
-                    self._instructions(event_type, context),
-                    {key: value for key, value in event.items() if key != "log_input_id"},
-                )
-                commands = self._issue_commands(result.commands, origin="model",
-                                                input_id=str(event.get("log_input_id", "")),
-                                                interaction_id=interaction_id)
+            result = self._generate(
+                self._instructions(event_type, context),
+                {key: value for key, value in event.items() if key != "log_input_id"},
+            )
+            commands = self._issue_commands(result.commands, origin="model",
+                                            input_id=str(event.get("log_input_id", "")),
+                                            interaction_id=interaction_id)
+        except _StaleExecution:
+            raise
         except Exception as exc:
             self._emit(
                 "agent_event_failed",
@@ -186,14 +274,13 @@ class AgentSession:
         if not isinstance(execution, dict):
             raise ValueError("agent_tick.execution must be an object")
 
-        with self.lock:
-            self._record_snapshot(snapshot)
-            failed_ids = self._reconcile_execution(execution)
-            new_commands: list[dict[str, Any]] = []
-            if self.profile.stationary_check:
-                new_commands = self._stationary_player_commands()
-            new_commands.extend(self._reactive_event_commands(snapshot))
-            outstanding = self._outstanding_commands(execution)
+        self._record_snapshot(snapshot)
+        failed_ids = self._reconcile_execution(execution)
+        new_commands: list[dict[str, Any]] = []
+        if self.profile.stationary_check:
+            new_commands = self._stationary_player_commands()
+        new_commands.extend(self._reactive_event_commands(snapshot))
+        outstanding = self._outstanding_commands(execution)
 
         if failed_ids:
             self._emit(
@@ -256,6 +343,8 @@ class AgentSession:
                 self._instructions(event["event_type"], ""),
                 event,
             )
+        except _StaleExecution:
+            raise
         except Exception:
             LOG.exception(
                 "Failed to generate reactive command for %s",
@@ -303,6 +392,8 @@ class AgentSession:
                     self._instructions("activity_context", self._snapshot_context()),
                     improv_event,
                 )
+            except _StaleExecution:
+                raise
             except Exception:
                 LOG.exception("Failed to improvise beat %s/%s", activity, beat_name)
                 return []
@@ -513,14 +604,20 @@ class AgentSession:
         actually heard, then cleared (they are now part of the response chain). Also advances the
         response-chain pointer. On failure the pending lines are kept for the next attempt.
         """
+        with self.execution_lock:
+            self._require_current_execution()
+            previous_response_id = self.previous_response_id
+            prior_assistant_lines = list(self.scripted_lines_pending) or None
         result = self.provider.generate(
             instructions=instructions,
             event=event,
-            previous_response_id=self.previous_response_id,
-            prior_assistant_lines=list(self.scripted_lines_pending) or None,
+            previous_response_id=previous_response_id,
+            prior_assistant_lines=prior_assistant_lines,
         )
-        self.scripted_lines_pending.clear()
-        self.previous_response_id = result.response_id
+        with self.execution_lock:
+            self._require_current_execution()
+            self.scripted_lines_pending.clear()
+            self.previous_response_id = result.response_id
         return result
 
     def _record_scripted_line(self, text: str | None) -> None:
@@ -531,26 +628,30 @@ class AgentSession:
 
         if not get_features().scripted_memory:
             return
-        self.scripted_lines_pending.append(text)
-        if len(self.scripted_lines_pending) > MAX_SCRIPTED_MEMORY:
-            del self.scripted_lines_pending[:-MAX_SCRIPTED_MEMORY]
+        with self.execution_lock:
+            self._require_current_execution()
+            self.scripted_lines_pending.append(text)
+            if len(self.scripted_lines_pending) > MAX_SCRIPTED_MEMORY:
+                del self.scripted_lines_pending[:-MAX_SCRIPTED_MEMORY]
 
     def _issue_commands(
         self,
         commands: list[AgentCommand],
         *, origin: str = "model", **metadata: str,
     ) -> list[dict[str, Any]]:
-        issued: list[dict[str, Any]] = []
-        for command in commands:
-            identified = command.issued()
-            command_id = identified.command_id
-            if command_id is None:
-                raise AssertionError("issued command is missing command_id")
-            self.commands[command_id] = TrackedCommand(identified, log_metadata={"origin": origin, **metadata})
-            self.command_order.append(command_id)
-            issued.append(self._wire_command(command_id))
-        self._trim_command_history()
-        return issued
+        with self.execution_lock:
+            self._require_current_execution()
+            issued: list[dict[str, Any]] = []
+            for command in commands:
+                identified = command.issued()
+                command_id = identified.command_id
+                if command_id is None:
+                    raise AssertionError("issued command is missing command_id")
+                self.commands[command_id] = TrackedCommand(identified, log_metadata={"origin": origin, **metadata})
+                self.command_order.append(command_id)
+                issued.append(self._wire_command(command_id))
+            self._trim_command_history()
+            return issued
 
     def _wire_command(self, command_id: str) -> dict[str, Any]:
         tracked = self.commands[command_id]
