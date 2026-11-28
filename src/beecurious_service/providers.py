@@ -1,14 +1,27 @@
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import os
 import ssl
+import time
 from typing import Any, Protocol
 from urllib import error, request
 
 import certifi
 
 from beecurious_service.config import Settings
+from beecurious_service.errors import ProviderError
 from beecurious_service.models import AgentCommand, validate_commands
+
+# Model budget: strictly inside the 20 s event budget the game waits for.
+DEFAULT_MODEL_TIMEOUT_S = 15.0
+DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# Absolute time.monotonic() deadline of the job currently being generated, set by the session in
+# the worker thread around provider.generate(). Providers that honour it clamp their connect/read
+# budget to the time actually left; providers that ignore it (mocks) keep the plain interface.
+GENERATION_DEADLINE: ContextVar[float | None] = ContextVar(
+    "beecurious_generation_deadline", default=None)
+MIN_USEFUL_BUDGET_S = 0.05
 
 
 @dataclass(frozen=True)
@@ -70,6 +83,8 @@ class OpenAIAgentProvider:
         if not settings.openai_api_key:
             raise ValueError("OPENAI_API_KEY is required for the OpenAI provider")
         self._settings = settings
+        self._timeout_s = float(getattr(settings, "model_timeout_s", DEFAULT_MODEL_TIMEOUT_S))
+        self._max_response_bytes = DEFAULT_MAX_RESPONSE_BYTES
         ca_bundle = os.getenv("SSL_CERT_FILE") or certifi.where()
         self._ssl_context = ssl.create_default_context(cafile=ca_bundle)
 
@@ -105,27 +120,100 @@ class OpenAIAgentProvider:
             method="POST",
         )
 
+        budget_s = self._timeout_s
+        job_deadline = GENERATION_DEADLINE.get()
+        if job_deadline is not None:
+            budget_s = min(budget_s, job_deadline - time.monotonic())
+        if budget_s < MIN_USEFUL_BUDGET_S:
+            # Do not start a request that cannot finish inside the job's remaining budget.
+            raise ProviderError("provider_timeout", "no time left for a model request",
+                                retryable=True)
+        deadline = time.monotonic() + budget_s
         try:
             with request.urlopen(
                 http_request,
-                timeout=60,
+                timeout=budget_s,
                 context=self._ssl_context,
             ) as response:
-                response_body = json.loads(response.read().decode("utf-8"))
+                raw_body = self._read_limited(response, deadline)
         except error.HTTPError as exc:
-            details = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"OpenAI request failed ({exc.code}): {details}") from exc
+            # Never echo provider bodies: they can contain request content.
+            status = exc.code
+            exc.close()
+            raise _http_status_error(status) from None
+        except ProviderError:
+            raise
         except error.URLError as exc:
-            raise RuntimeError(f"Could not connect securely to OpenAI: {exc.reason}") from exc
+            if isinstance(exc.reason, TimeoutError):
+                raise ProviderError("provider_timeout", "model request timed out",
+                                    retryable=True) from None
+            raise ProviderError("provider_unavailable", "could not reach the model service",
+                                retryable=True) from None
+        except TimeoutError:
+            raise ProviderError("provider_timeout", "model request timed out",
+                                retryable=True) from None
+        except OSError:
+            raise ProviderError("provider_unavailable", "could not reach the model service",
+                                retryable=True) from None
+
+        return self._parse_response(raw_body)
+
+    def _read_limited(self, response: Any, deadline: float) -> bytes:
+        """Read with a total deadline and size cap (urllib's timeout is per blocking read)."""
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() >= deadline:
+                raise ProviderError("provider_timeout", "model response timed out", retryable=True)
+            chunk = response.read(65536)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > self._max_response_bytes:
+                raise ProviderError("provider_response_too_large", "model response too large")
+            chunks.append(chunk)
+
+    def _parse_response(self, raw_body: bytes) -> ProviderResult:
+        try:
+            response_body = json.loads(raw_body.decode("utf-8"))
+        except ValueError:
+            raise ProviderError("invalid_provider_response",
+                                "model response was not JSON", retryable=True) from None
+        if not isinstance(response_body, dict):
+            raise ProviderError("invalid_provider_response", "model response was not an object",
+                                retryable=True)
+        if response_body.get("error"):
+            raise ProviderError("provider_error", "model service reported an error", retryable=True)
+        status = response_body.get("status")
+        if status is not None and status != "completed":
+            if status == "incomplete":
+                raise ProviderError("incomplete_output", "model output was incomplete",
+                                    retryable=True)
+            if status in ("failed", "cancelled"):
+                raise ProviderError("provider_failed", "model generation failed", retryable=True)
+            raise ProviderError("provider_unexpected_status",
+                                "model response was not completed", retryable=True)
 
         output_text = _extract_output_text(response_body)
-        parsed_output = json.loads(output_text)
+        try:
+            parsed_output = json.loads(output_text)
+        except ValueError:
+            raise ProviderError("invalid_model_output", "model output was not valid JSON",
+                                retryable=True) from None
+        if not isinstance(parsed_output, dict) or "commands" not in parsed_output:
+            raise ProviderError("invalid_model_output", "model output had no commands",
+                                retryable=True)
+        try:
+            commands = validate_commands(parsed_output["commands"], strict=True)
+        except ValueError:
+            raise ProviderError("invalid_model_output", "model output failed command validation",
+                                retryable=True) from None
+        usage = response_body.get("usage")
         return ProviderResult(
-            commands=validate_commands(parsed_output.get("commands")),
-            response_id=response_body.get("id"),
-            usage=response_body.get("usage")
-            if isinstance(response_body.get("usage"), dict)
-            else None,
+            commands=commands,
+            response_id=response_body.get("id")
+            if isinstance(response_body.get("id"), str) else None,
+            usage=usage if isinstance(usage, dict) else None,
             model=self._settings.model,
         )
 
@@ -152,16 +240,36 @@ class OpenAIAgentProvider:
         return items
 
 
-def _extract_output_text(response_body: dict[str, Any]) -> str:
-    if isinstance(response_body.get("output_text"), str):
-        return response_body["output_text"]
+def _http_status_error(status: int) -> ProviderError:
+    if status == 429:
+        return ProviderError("provider_rate_limited", "model service rate limited", retryable=True)
+    if status in (401, 403):
+        return ProviderError("provider_auth_failed", "model service rejected credentials")
+    if status == 408 or status >= 500:
+        return ProviderError("provider_server_error", "model service error", retryable=True)
+    return ProviderError("provider_request_rejected", "model service rejected the request")
 
-    for output_item in response_body.get("output", []):
-        for content_item in output_item.get("content", []):
+
+def _extract_output_text(response_body: dict[str, Any]) -> str:
+    """Return the model's text; refusals and empty output are explicit failures."""
+    output = response_body.get("output")
+    items = [item for item in output if isinstance(item, dict)] if isinstance(output, list) else []
+    for output_item in items:
+        content = output_item.get("content")
+        for content_item in content if isinstance(content, list) else []:
+            if isinstance(content_item, dict) and content_item.get("type") == "refusal":
+                raise ProviderError("model_refusal", "the model refused the request")
+    if isinstance(response_body.get("output_text"), str) and response_body["output_text"].strip():
+        return response_body["output_text"]
+    for output_item in items:
+        content = output_item.get("content")
+        for content_item in content if isinstance(content, list) else []:
+            if not isinstance(content_item, dict):
+                continue
             text = content_item.get("text")
-            if isinstance(text, str):
+            if isinstance(text, str) and text.strip():
                 return text
-    raise ValueError("OpenAI response did not contain output text")
+    raise ProviderError("empty_model_output", "the model returned no output text", retryable=True)
 
 
 def create_provider(settings: Settings) -> AgentProvider:

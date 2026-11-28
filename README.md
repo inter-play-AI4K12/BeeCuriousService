@@ -104,6 +104,10 @@ in `participant_id`; use the study's pseudonymous participant code.
 - `GET /v1/sessions/{agent_session_id}/logs` with optional `event_type`,
   `interaction_id`, `hours`, and `limit` query parameters
 - `DELETE /v1/sessions/{agent_session_id}`
+- Protocol v2 (repair branches): tagged idempotent async `POST .../events`,
+  `GET .../events/{event_id}?execution_epoch=N` polling, and model-free `POST .../reconcile`.
+  See [docs/protocol-v2-service.md](docs/protocol-v2-service.md) for the contract, locking model,
+  limits, retention window and diagnostics. Untagged v1 event requests still work synchronously.
 
 On the repair branches, each Fabric agent instance sends a positive, process-monotonic
 `execution_epoch` at the top level of every event request. The service echoes that integer in

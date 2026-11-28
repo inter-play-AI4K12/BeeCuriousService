@@ -40,6 +40,17 @@ class Settings:
     loki_url: str
     loki_username: str
     loki_password: str | None
+    # Operational limits (tunable; see docs/protocol-v2-service.md).
+    model_timeout_s: float = 15.0
+    provider_workers: int = 2
+    provider_backlog: int = 8
+    max_sessions: int = 16
+    session_idle_ttl_s: float = 1800.0
+    max_body_bytes: int = 1024 * 1024
+    body_read_timeout_s: float = 2.0
+    max_handlers: int = 16
+    # "" -> logs/beecurious-diagnostics.jsonl ; "off" disables ; else a file path.
+    diagnostics_path: str = ""
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -62,4 +73,29 @@ class Settings:
             ),
             loki_username=os.getenv("LOKI_USER", "beetrap"),
             loki_password=os.getenv("LOKI_PASSWORD"),
+            model_timeout_s=_env_float("BEECURIOUS_MODEL_TIMEOUT_S", 15.0, 1.0, 19.0),
+            provider_workers=_env_int("BEECURIOUS_PROVIDER_WORKERS", 2, 1, 8),
+            provider_backlog=_env_int("BEECURIOUS_PROVIDER_BACKLOG", 8, 1, 256),
+            max_sessions=_env_int("BEECURIOUS_MAX_SESSIONS", 16, 1, 1000),
+            session_idle_ttl_s=_env_float("BEECURIOUS_SESSION_IDLE_TTL_S", 1800.0, 1.0, 86400.0),
+            max_body_bytes=_env_int("BEECURIOUS_MAX_BODY_BYTES", 1024 * 1024, 1024, 16 * 1024 * 1024),
+            body_read_timeout_s=_env_float("BEECURIOUS_BODY_READ_TIMEOUT_S", 2.0, 0.1, 30.0),
+            max_handlers=_env_int("BEECURIOUS_MAX_HANDLERS", 16, 1, 256),
+            diagnostics_path=os.getenv("BEECURIOUS_DIAGNOSTICS", ""),
         )
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return min(maximum, max(minimum, value))
+
+
+def _env_float(name: str, default: float, minimum: float, maximum: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return min(maximum, max(minimum, value))
