@@ -1,0 +1,18 @@
+name: service checks
+on: [pull_request, push]
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: offline provider and loopback HTTP regressions
+        env:
+          PYTHONPATH: src
+          BEECURIOUS_AGENT_PROVIDER: mock
+        run: python -B -m unittest discover -s tests -q

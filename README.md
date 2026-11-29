@@ -1,22 +1,25 @@
+> Repair contract: see `docs/protocol-v2-service.md` and the paired game's
+> `docs/REPAIR_RELEASE.md`. Unit tests use fake providers; starting a configured real provider
+> is a separate gameplay action. Original code and Son branches remain untouched.
+
 # BeeCuriousService
 
 Python service that owns Bip's prompt, conversation state, model calls, and command generation.
 The Fabric mod sends game events and world context to this service, then executes the returned
 Minecraft commands.
 
-## Running the `Son` branch (Base 2)
+## Running the paired repair branches (Base 2)
 
 This branch serves Bip 4.0, who runs the whole BeetrapMC game: the intro, the four tutorial
-stages and the real game. Pair it with the **`Son` branch of BeetrapMC** (its README has the full
-game setup).
+stages and the real game. Pair it with the matching **protocol 2 repaired game**. The original Son checkout is a
+preserved baseline and does not implement this transport.
 
 ```bash
-cp .env.example .env
 python -m pip install -e .
 PYTHONPATH=src python -m beecurious_service
 ```
 
-In `.env`, set `BEECURIOUS_AGENT_PROVIDER=openai` and `OPENAI_API_KEY`, and keep
+Create `.env` from `.env.example` only if it does not already exist. In `.env`, set `BEECURIOUS_AGENT_PROVIDER=openai` and `OPENAI_API_KEY`, and keep
 `BEECURIOUS_DEFAULT_AGENT=bip` with `BEECURIOUS_DEFAULT_AGENT_VERSION=4.0`. With the default `mock`
 provider, Bip's scripted lines still play but his chat replies are placeholders. Keep the service
 running while you play.

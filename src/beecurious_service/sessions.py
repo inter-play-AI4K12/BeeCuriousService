@@ -117,6 +117,7 @@ class TrackedCommand:
     # Verbatim scripted line awaiting delivery confirmation (memory is only fed by confirmed lines).
     line: str | None = None
     garden_revision: int = 0
+    delivery_uncertain: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ class Job:
     can_nudge: bool = True
     lost: list[str] = field(default_factory=list)
     new_commands: list[dict[str, Any]] = field(default_factory=list)
+    issued_command_ids: list[str] = field(default_factory=list)
     degraded: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
     error: BaseException | None = None
@@ -183,6 +185,7 @@ class AgentSession:
     )
     commands: dict[str, TrackedCommand] = field(default_factory=dict, repr=False)
     command_order: deque[str] = field(default_factory=deque, repr=False)
+    delivery_history: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=20), repr=False)
     # DEPRECATED legacy list of unconfirmed scripted lines. Nothing in the service writes it any
     # more (delivery-aware memory uses TrackedCommand.line + heard_scripted); it is kept so direct
     # writers keep working, is cleared on restart, and is folded like confirmed memory.
@@ -294,6 +297,8 @@ class AgentSession:
     def _reset_state_for_epoch_locked(self, epoch: int) -> None:
         # Close every old-game gate FIRST so a still-running provider call cannot commit.
         self._cancel_jobs_locked("epoch_replaced", below=epoch)
+        self._cancel_commands_locked()
+        self.delivery_history.extend(self._delivery_facts_locked())
         self.commands.clear()
         self.command_order.clear()
         self.snapshots.clear()
@@ -329,6 +334,7 @@ class AgentSession:
         for tracked in self.commands.values():
             if tracked.garden_revision < revision and tracked.state == "issued":
                 tracked.state = "cancelled"
+                tracked.delivery_uncertain = True
                 tracked.line = None
         self._diag("garden_revision", reason="garden_revision_changed")
         self._pump_locked()
@@ -380,19 +386,36 @@ class AgentSession:
         for tracked in self.commands.values():
             if tracked.state not in TERMINAL_COMMAND_STATES:
                 tracked.state = "cancelled"
+                tracked.delivery_uncertain = True
             tracked.line = None
+
+    def _cancel_job_issued_locked(self, job: Job) -> bool:
+        """Never leave a failed turn's undispatched prefix available for later reconcile.
+
+        Already scheduled or terminal actions may have reached the player; leave their final
+        report authoritative. Any issued prefix makes regeneration unsafe to retry blindly.
+        """
+        for command_id in job.issued_command_ids:
+            tracked = self.commands.get(command_id)
+            if tracked is not None and tracked.state == "issued":
+                tracked.state = "cancelled"
+                tracked.delivery_uncertain = True
+                tracked.line = None
+        return bool(job.issued_command_ids)
 
     def _close_gate_locked(self, job: Job, reason: str) -> None:
         if not job.gate_open:
             return
         job.gate_open = False
         job.close_reason = reason
+        partial = self._cancel_job_issued_locked(job)
         self._diag("gate_closed", job, reason=reason)
         record = job.record
         if record is not None and not record.terminal:
             if reason == "deadline_exceeded":
                 self.ledger.finish(record, "failed",
-                                   error={"code": "deadline_exceeded", "retryable": True})
+                                   error={"code": "deadline_exceeded", "retryable": not partial,
+                                          **({"partial_execution": True} if partial else {})})
             elif reason in ("service_shutdown", "server_busy"):
                 self.ledger.finish(record, "failed", error={"code": reason, "retryable": True})
             else:
@@ -768,6 +791,7 @@ class AgentSession:
             job.finished.set()
 
     def _finish_ok_locked(self, job: Job, result: dict[str, Any]) -> None:
+        self._require_gate_locked(job)
         job.state = "done"
         if job.degraded:
             result["degraded"] = list(job.degraded)
@@ -788,10 +812,15 @@ class AgentSession:
         job.state = "done"
         job.error = exc
         code, retryable = classify_failure(exc)
+        partial = self._cancel_job_issued_locked(job)
+        job.gate_open = False
+        job.close_reason = code
         LOG.warning("Turn failed session=%s code=%s type=%s", self.agent_session_id, code,
                     type(exc).__name__)
         if job.record is not None and not job.record.terminal:
-            self.ledger.finish(job.record, "failed", error={"code": code, "retryable": retryable})
+            self.ledger.finish(job.record, "failed", error={"code": code,
+                               "retryable": retryable and not partial,
+                               **({"partial_execution": True} if partial else {})})
 
     def _record_response_locked(self, record: EventRecord) -> tuple[int, dict[str, Any]]:
         status = record.status
@@ -893,11 +922,20 @@ class AgentSession:
         """
         if job.inline:
             raise AssertionError("inline turns must never call the provider")
+        reserve_started = time.monotonic()
         with self.lock:
+            reserved_at = time.monotonic()
             self._require_gate_locked(job)
             instructions = instructions_fn()
             previous_response_id = self.previous_response_id
             lines, upto_seq, legacy_count = self._memory_snapshot_locked()
+            delivery = (list(self.delivery_history) + self._delivery_facts_locked())[-20:]
+            # Generation is not proof of playback. Carry acknowledged execution facts as event
+            # data, including cancelled replies retained in previous_response_id after restart.
+            # Persona prompts and the provider's response chain are deliberately unchanged.
+            provider_event = {**event, "execution_delivery": delivery} if delivery else dict(event)
+        self._diag("reserve", job, lock_wait_ms=round((reserved_at - reserve_started) * 1000, 3),
+                   lock_hold_ms=round((time.monotonic() - reserved_at) * 1000, 3))
         started = time.monotonic()
         # Providers that honour it clamp their connect/read budget to the time this job has
         # left (a turn that waited in the queue must not start a full-length request); mocks
@@ -907,7 +945,7 @@ class AgentSession:
         try:
             result = self.provider.generate(
                 instructions=instructions,
-                event=event,
+                event=provider_event,
                 previous_response_id=previous_response_id,
                 prior_assistant_lines=lines,
             )
@@ -919,16 +957,21 @@ class AgentSession:
             GENERATION_DEADLINE.reset(deadline_token)
         self._diag("provider", job, dur_ms=round((time.monotonic() - started) * 1000), code="ok")
         built = build_commands(result)
+        commit_started = time.monotonic()
         with self.lock:
+            commit_acquired = time.monotonic()
             try:
                 self._require_gate_locked(job)
             except _StaleExecution as exc:
-                self._diag("commit", job, result="rejected", reason=exc.reason)
+                self._diag("commit", job, result="rejected", reason=exc.reason,
+                           lock_wait_ms=round((commit_acquired - commit_started) * 1000, 3))
                 raise
             self.previous_response_id = result.response_id
             self._fold_memory_locked(upto_seq, legacy_count)
             commands = self._issue_commands_locked(job, built, origin=origin, **metadata)
         self._diag("commit", job, result="committed", command_count=len(commands),
+                   lock_wait_ms=round((commit_acquired - commit_started) * 1000, 3),
+                   lock_hold_ms=round((time.monotonic() - commit_acquired) * 1000, 3),
                    command_ids=",".join(c["command_id"] for c in commands[:8]),
                    input_id=metadata.get("input_id") or job.input_id)
         return result, commands
@@ -937,6 +980,21 @@ class AgentSession:
         lines = [text for _, text in self.heard_scripted] + list(self.scripted_lines_pending)
         upto = self.heard_scripted[-1][0] if self.heard_scripted else 0
         return (lines or None), upto, len(self.scripted_lines_pending)
+
+    def _delivery_facts_locked(self) -> list[dict[str, Any]]:
+        facts: list[dict[str, Any]] = []
+        for command_id in reversed(self.command_order):
+            tracked = self.commands.get(command_id)
+            if tracked is None or tracked.command.type != "say" or not tracked.command.args:
+                continue
+            facts.append({"command_id": command_id, "execution_epoch": tracked.epoch,
+                          "text": tracked.command.args[0],
+                          "outcome": ("cancelled_unconfirmed" if tracked.delivery_uncertain
+                                      and tracked.state == "cancelled" else tracked.state),
+                          "audio_confirmed": tracked.state == "completed"})
+            if len(facts) == 20:
+                break
+        return list(reversed(facts))
 
     def _fold_memory_locked(self, upto_seq: int, legacy_count: int) -> None:
         """Lines handed to the model are now part of its chain; keep any heard meanwhile."""
@@ -1324,6 +1382,7 @@ class AgentSession:
                 tracked.line = identified.args[0]
             self.commands[command_id] = tracked
             self.command_order.append(command_id)
+            job.issued_command_ids.append(command_id)
             issued.append(self._wire_command(command_id))
         self._trim_command_history_locked()
         return issued

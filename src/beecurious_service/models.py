@@ -35,6 +35,8 @@ def validate_commands(raw_commands: Any, *, strict: bool = False) -> list[AgentC
     """
     if not isinstance(raw_commands, list):
         raise ValueError("commands must be a list")
+    if strict and len(raw_commands) > 32:
+        raise ValueError("too many commands in one response")
 
     commands: list[AgentCommand] = []
     for raw_command in raw_commands:
@@ -61,6 +63,8 @@ def _validate_one(raw_command: Any, strict: bool) -> AgentCommand | None:
 
     string_args = [str(arg) for arg in args]
     if command_type == "say" and len(string_args) == 1 and string_args[0].strip():
+        if strict and len(string_args[0]) > 2000:
+            return None
         return AgentCommand(command_type, string_args)
     if command_type == "fly_to" and _valid_fly_to_args(string_args):
         return AgentCommand(command_type, string_args)
@@ -75,4 +79,5 @@ def _validate_one(raw_command: Any, strict: bool) -> AgentCommand | None:
 def _valid_fly_to_args(args: list[str]) -> bool:
     if args in (["player"], ["beehive"]):
         return True
-    return len(args) == 2 and args[0] == "flower" and args[1].isdigit()
+    return (len(args) == 2 and args[0] == "flower" and len(args[1]) <= 9
+            and args[1].isascii() and args[1].isdecimal())

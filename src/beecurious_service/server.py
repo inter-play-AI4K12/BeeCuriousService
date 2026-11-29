@@ -3,9 +3,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 from pathlib import Path
+from queue import Empty, Full, Queue
 import signal
 import socket
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Thread, Timer
 import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -58,12 +59,21 @@ class BoundedHTTPServer(ThreadingHTTPServer):
         self.diagnostics: DiagnosticLog | None = None
         self._stop_maintenance = Event()
         self._maintenance: Thread | None = None
+        self._stop_rejections = Event()
+        self._rejections: Queue[Any] = Queue(maxsize=max(1, max_handlers))
         super().__init__(address, handler)
+        # Draining an unread request avoids Windows resetting the 503. Do this on one
+        # bounded worker, never in the accept loop or on an unbounded new thread.
+        self._rejection_worker = Thread(target=self._reject_loop, name="beecurious-busy", daemon=True)
+        self._rejection_worker.start()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
             self.rejected_connections += 1
-            self._reject_busy(request)
+            try:
+                self._rejections.put_nowait(request)
+            except Full:
+                self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
@@ -84,7 +94,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             f"Content-Length: {len(body)}\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
         ).encode("ascii")
         try:
-            request.settimeout(0.5)
+            request.settimeout(0.1)
             request.sendall(head + body)
             request.shutdown(socket.SHUT_WR)
             request.settimeout(0.2)
@@ -93,6 +103,25 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             pass
         finally:
             self.shutdown_request(request)
+
+    def _reject_loop(self) -> None:
+        while not self._stop_rejections.is_set():
+            try:
+                request = self._rejections.get(timeout=0.05)
+            except Empty:
+                continue
+            self._reject_busy(request)
+
+    def server_close(self) -> None:
+        self._stop_rejections.set()
+        while True:
+            try:
+                self.shutdown_request(self._rejections.get_nowait())
+            except Empty:
+                break
+        super().server_close()
+        if hasattr(self, "_rejection_worker"):
+            self._rejection_worker.join(0.5)
 
     def start_maintenance(self) -> None:
         """Periodic idle-session sweep (idle TTL)."""
@@ -129,6 +158,33 @@ class BeeCuriousRequestHandler(BaseHTTPRequestHandler):
     body_read_timeout_s = DEFAULT_BODY_READ_TIMEOUT_S
     # Socket timeout for the request line and headers (the body has its own total deadline).
     timeout = 5.0
+    header_timeout_s = 5.0
+
+    def handle_one_request(self) -> None:
+        # A socket timeout alone resets on each receive and permits endless trickling.
+        # Stop the watchdog immediately after headers, before body/model processing.
+        def interrupt() -> None:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        self._header_watchdog = Timer(self.header_timeout_s, interrupt)
+        self._header_watchdog.daemon = True
+        self._header_watchdog.start()
+        try:
+            super().handle_one_request()
+        except OSError:
+            self.close_connection = True
+        finally:
+            self._header_watchdog.cancel()
+
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()
+        finally:
+            self._header_watchdog.cancel()
 
     def do_GET(self) -> None:
         self._guarded(self._handle_get)
@@ -311,6 +367,22 @@ class BeeCuriousRequestHandler(BaseHTTPRequestHandler):
         if length == 0:
             return {}
         if length > self.max_body_bytes:
+            # Closing a TCP socket with unread body bytes can reset it on Windows and hide
+            # the 413 itself. Discard a bounded amount without parsing or retaining content.
+            # Huge/slow bodies still cannot occupy a handler beyond this short drain budget.
+            left = min(length, self.max_body_bytes + 65536)
+            until = time.monotonic() + 0.25
+            try:
+                while left and time.monotonic() < until:
+                    self.connection.settimeout(max(0.001, until - time.monotonic()))
+                    chunk = self.rfile.read1(min(left, 65536))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(self.timeout)
             raise _HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "body_too_large")
 
         deadline = time.monotonic() + self.body_read_timeout_s

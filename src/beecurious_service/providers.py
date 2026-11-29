@@ -1,5 +1,6 @@
 from contextvars import ContextVar
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import os
 import ssl
@@ -12,6 +13,7 @@ import certifi
 from beecurious_service.config import Settings
 from beecurious_service.errors import ProviderError
 from beecurious_service.models import AgentCommand, validate_commands
+from beecurious_service.http_deadline import DeadlineTransport
 
 # Model budget: strictly inside the 20 s event budget the game waits for.
 DEFAULT_MODEL_TIMEOUT_S = 15.0
@@ -130,12 +132,10 @@ class OpenAIAgentProvider:
                                 retryable=True)
         deadline = time.monotonic() + budget_s
         try:
-            with request.urlopen(
-                http_request,
-                timeout=budget_s,
-                context=self._ssl_context,
-            ) as response:
-                raw_body = self._read_limited(response, deadline)
+            with DeadlineTransport(deadline) as transport:
+                with transport.open(http_request, timeout=budget_s,
+                                    context=self._ssl_context) as response:
+                    raw_body = self._read_limited(response, deadline)
         except error.HTTPError as exc:
             # Never echo provider bodies: they can contain request content.
             status = exc.code
@@ -144,7 +144,7 @@ class OpenAIAgentProvider:
         except ProviderError:
             raise
         except error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
+            if isinstance(exc.reason, TimeoutError) or time.monotonic() >= deadline:
                 raise ProviderError("provider_timeout", "model request timed out",
                                     retryable=True) from None
             raise ProviderError("provider_unavailable", "could not reach the model service",
@@ -152,20 +152,26 @@ class OpenAIAgentProvider:
         except TimeoutError:
             raise ProviderError("provider_timeout", "model request timed out",
                                 retryable=True) from None
-        except OSError:
+        except (OSError, HTTPException):
+            if time.monotonic() >= deadline:
+                raise ProviderError("provider_timeout", "model request timed out",
+                                    retryable=True) from None
             raise ProviderError("provider_unavailable", "could not reach the model service",
                                 retryable=True) from None
 
         return self._parse_response(raw_body)
 
     def _read_limited(self, response: Any, deadline: float) -> bytes:
-        """Read with a total deadline and size cap (urllib's timeout is per blocking read)."""
+        """Bound size and check the shared transport deadline between available chunks."""
         chunks: list[bytes] = []
         total = 0
+        read = getattr(response, "read1", response.read)
         while True:
             if time.monotonic() >= deadline:
                 raise ProviderError("provider_timeout", "model response timed out", retryable=True)
-            chunk = response.read(65536)
+            chunk = read(65536)
+            if time.monotonic() >= deadline:
+                raise ProviderError("provider_timeout", "model response timed out", retryable=True)
             if not chunk:
                 return b"".join(chunks)
             total += len(chunk)

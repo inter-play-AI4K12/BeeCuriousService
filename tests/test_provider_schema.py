@@ -61,7 +61,7 @@ class OpenAIProviderTest(unittest.TestCase):
                 raise outcome
             return outcome
 
-        with patch("beecurious_service.providers.request.urlopen", side_effect=fake_urlopen):
+        with patch("beecurious_service.providers.DeadlineTransport.open", side_effect=fake_urlopen):
             result = provider.generate("instr", {"event_type": "chat"}, None)
         self.generated_timeout = fake_urlopen.timeout
         return result
@@ -177,6 +177,19 @@ class OpenAIProviderTest(unittest.TestCase):
 
 
 class StrictValidationTest(unittest.TestCase):
+    def test_flower_ids_are_bounded_ascii_decimal_java_integers(self):
+        for flower_id in ("²", "٣", "", "9" * 10000, "2147483648", "-1", "1.0"):
+            with self.subTest(flower_id=flower_id[:20]), self.assertRaises(ValueError):
+                validate_commands([{"type": "fly_to", "args": ["flower", flower_id]}], strict=True)
+        for flower_id in ("0", "4", "999999999"):
+            self.assertEqual(len(validate_commands([{"type": "fly_to", "args": ["flower", flower_id]}], strict=True)), 1)
+    def test_long_speech_and_large_command_batches_fail_as_a_whole(self):
+        with self.assertRaises(ValueError):
+            validate_commands([{"type": "say", "args": ["x" * 2001]}], strict=True)
+        with self.assertRaises(ValueError):
+            validate_commands([{"type": "done", "args": []}] * 33, strict=True)
+        self.assertEqual(len(validate_commands([{"type": "say", "args": ["x" * 2000]}], strict=True)), 1)
+
     def test_strict_rejects_what_lenient_skips(self):
         mixed = [{"type": "say", "args": ["ok"]}, "junk", {"type": "say", "args": []}]
         self.assertEqual(len(validate_commands(mixed)), 1)

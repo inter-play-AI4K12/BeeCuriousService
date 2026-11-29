@@ -284,7 +284,7 @@ class RemainingDeadlineClampTest(Base):
 
         text = json.dumps({"commands": [{"type": "say", "args": ["hi"]}]})
         body = json.dumps({"status": "completed", "output_text": text}).encode()
-        with patch("beecurious_service.providers.request.urlopen",
+        with patch("beecurious_service.providers.DeadlineTransport.open",
                    side_effect=lambda *a, **k: (fake_urlopen(*a, **k), Response(body))[1]):
             provider.generate("i", {"event_type": "chat"}, None)
         return seen["timeout"]
@@ -312,7 +312,7 @@ class RemainingDeadlineClampTest(Base):
         provider = self.provider_with_fake_urlopen()
         token = GENERATION_DEADLINE.set(time.monotonic() - 1.0)
         try:
-            with patch("beecurious_service.providers.request.urlopen",
+            with patch("beecurious_service.providers.DeadlineTransport.open",
                        side_effect=AssertionError("request started")):
                 with self.assertRaises(ProviderError) as caught:
                     provider.generate("i", {"event_type": "chat"}, None)
@@ -556,8 +556,11 @@ class ClientDisconnectTest(unittest.TestCase):
 
     def test_failure_response_to_vanished_client_does_not_raise(self):
         handler = self.handler()
-        with self.assertNoLogs("beecurious_service.server", level="ERROR"):
+        # The real handler failure remains observable; only the expected aborted response is quiet.
+        with self.assertLogs("beecurious_service.server", level="ERROR") as captured:
             handler._guarded(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual(len(captured.records), 1)
+        self.assertIn("Request failed", captured.records[0].getMessage())
         self.assertTrue(handler.close_connection)
 
 

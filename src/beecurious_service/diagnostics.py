@@ -32,6 +32,7 @@ NUMBER_KEYS = frozenset({
     "execution_epoch", "garden_revision", "seq", "dur_ms", "queue_ms", "total_ms", "budget_ms",
     "waiting", "pending", "outstanding", "lost", "commands", "command_count", "status",
     "dropped_before",
+    "lock_wait_ms", "lock_hold_ms",
 })
 CODE_KEYS = frozenset({"code", "reason", "result", "route", "method", "provider", "model",
                        "source", "origin", "activity", "beat"})

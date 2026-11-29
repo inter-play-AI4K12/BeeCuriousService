@@ -40,7 +40,7 @@ Always echoes `protocol_version, execution_epoch, event_id, sequence, status, co
 `retryable` means "submit again as a **new** event id". A duplicate id always returns the stored
 result; it is never regenerated.
 
-Failure codes: `deadline_exceeded` (retryable), `provider_timeout`, `provider_unavailable`,
+Failure codes: `deadline_exceeded` (retryable only before any commands were issued), `provider_timeout`, `provider_unavailable`,
 `provider_rate_limited`, `provider_server_error`, `invalid_model_output`, `incomplete_output`,
 `empty_model_output`, `provider_failed`, `provider_error` (all retryable); `model_refusal`,
 `provider_auth_failed`, `provider_request_rejected`, `provider_response_too_large`,
@@ -80,6 +80,9 @@ lane. A stale epoch returns `status:"cancelled"`. A newer epoch cancels the old 
 commands but keeps committed conversation memory.
 
 `execution` accepts the v1 keys plus `cancelled_command_ids` and `text_only_command_ids`.
+If a batched tick fails after issuing a prefix, its still-issued commands are cancelled, while
+already scheduled/terminal commands keep their execution reports. The failure carries
+`partial_execution:true` and `retryable:false`; do not regenerate that tick as a new event.
 Command states: `issued -> scheduled -> completed | failed | cancelled | text_only | lost`.
 `completed` for `say` means audible playback finished; `text_only` means shown as text and must not
 be reported as audio. A command that was `scheduled` and is then neither current/queued nor terminal
@@ -125,8 +128,9 @@ call. Issuance is never memory. `failed`, `cancelled`, `lost` and never-confirme
 `heard_scripted` is retained across a game restart (epoch change) and a failed provider call; it is
 folded (removed) only on a current commit, and lines heard *during* generation stay for the next call.
 `scripted_lines_pending` is a deprecated compatibility list: nothing writes it, direct writers still
-work, it is cleared on restart. Model-generated lines are in the provider's response chain once their
-turn commits; this change does not make *those* delivery-aware.
+work, it is cleared on restart. Model-generated text remains in the provider's response chain
+once its turn commits; the separate `execution_delivery` facts clarify its acknowledged or
+uncertain delivery without rewriting that response chain.
 
 ## Limits (defaults; `Settings`/env)
 
@@ -134,13 +138,15 @@ turn commits; this change does not make *those* delivery-aware.
 | --- | --- | --- |
 | provider workers (global) | 2 | `BEECURIOUS_PROVIDER_WORKERS` |
 | waiting turns per session | 4 (+1 active) | - |
-| model timeout (per socket op **and** total read deadline) | 15 s | `BEECURIOUS_MODEL_TIMEOUT_S` |
+| model request wall deadline (DNS wait, connect, TLS, headers and body) | 15 s | `BEECURIOUS_MODEL_TIMEOUT_S` |
+| isolated OS DNS calls | 2, no waiting backlog | - |
 | model response size | 2 MiB | - |
 | nonterminal commands before admission rejects | 1000 | - |
 | terminal command history | 500 | - |
 | terminal event retention | 256 | - |
 | HTTP body | 1 MiB (413) | `BEECURIOUS_MAX_BODY_BYTES` |
 | body read deadline | 2 s (408) | `BEECURIOUS_BODY_READ_TIMEOUT_S` |
+| total request line + header deadline | 5 s | handler `header_timeout_s` |
 | concurrent handlers | 16 (extra -> 503 `server_busy`) | `BEECURIOUS_MAX_HANDLERS` |
 | sessions | 16 (429 `session_capacity`) | `BEECURIOUS_MAX_SESSIONS` |
 | idle session TTL | 30 min (never with a turn in flight) | `BEECURIOUS_SESSION_IDLE_TTL_S` |
@@ -149,6 +155,14 @@ Binds `127.0.0.1` by default. Shutdown (`SIGINT`/`SIGTERM`/`close_service`) clos
 stops workers, flushes diagnostics. Model output is validated strictly: any malformed or
 non-allowlisted command (`say`/`fly_to`/`done`) rejects the **whole** response; refusals,
 `incomplete`/`failed` statuses, empty output and malformed JSON are explicit failures.
+
+The provider uses a per-request urllib opener, preserving standard proxy and certificate handling.
+One watchdog owns sockets before connect and before the TLS handshake, and every resolved
+address shares the remaining wall budget. OS name resolution itself cannot be cancelled:
+at most two daemon lookups may outlive a timed-out request. Model workers stop waiting on time;
+while both resolver slots are occupied, new lookups fail promptly until capacity returns.
+No global opener or socket default is changed. Loopback regressions cover DNS stalls, multiple
+addresses, silent/trickled response headers, a stalled TLS handshake, slow body and trailers.
 
 ## Local diagnostics
 
@@ -174,3 +188,20 @@ transcripts, prompts, commands and credentials are never written. Phases: `event
    to "missing in two consecutive reconciles" (one-line change, `_reconcile_execution`).
 3. `failed`/`cancelled` event results are HTTP 200 (they are a valid answer about the job); only
    `rejected` uses 4xx.
+
+## Delivery facts and bounded output
+
+The generated response chain is retained across restart. Generation alone is not evidence that
+a line was played: each provider event includes at most 20 recent `execution_delivery` facts
+when available, carrying command identity, epoch, exact text, acknowledged outcome and
+`audio_confirmed`. Service-cancelled replies without a final client acknowledgement use
+`cancelled_unconfirmed`: some or all audio may have reached the player before the last report.
+An acknowledged cancellation remains `cancelled`. Text-only delivery does
+not imply audio completion. These are structured execution facts; persona prompts are unchanged.
+Only confirmed prepared lines are folded into scripted assistant memory. Failed/stale provider
+calls cannot advance the chain or consume pending confirmed memory.
+
+Strict live model validation rejects the whole result above 32 commands or a say argument above
+2,000 characters. HTTP diagnostics distinguish reserve/commit lock wait from provider duration.
+Oversized bodies are rejected with a bounded discard so Windows does not hide a small 413 reply
+behind a connection reset; this never parses or retains the rejected content.
