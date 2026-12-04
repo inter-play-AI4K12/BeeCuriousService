@@ -62,7 +62,7 @@ _NUDGE_GUESS = "Just guess, I wanna hear what you think!"
 _CLOCK_HANDOFF = Beat(
     requires="time_travel_handover",
     fly_to=("player",),
-    say="Here, take these clocks! Right-click them to rewind and fast-forward the garden.",
+    say="Here, take these clocks! Left-click them to rewind and fast-forward the garden.",
     give_clocks=True,
     scripted_only=True,
 )
@@ -185,6 +185,9 @@ _POLLINATE: dict[str, Beat] = {
     "demo_finish": _say(
         "Point at any flower to see its information. Now let's pollinate!"
     ),
+    # After the clocks are handed over, the game waits until the player actually rewinds.
+    "try_clocks_nudge_0": _say("Hold the left clock and left-click to go back."),
+    "try_clocks_nudge_1": _say("Go on, rewind and see how the garden looked before."),
     "hello": _say("Hi, I'm Bip Buzzley! What's your name?", fly_to=("player",)),
     "hello_nudge_0": _say("So, what should I call you?"),
     "hello_nudge_1": _say("You can type your name in chat, I'm all ears."),
@@ -202,12 +205,12 @@ _POLLINATE: dict[str, Beat] = {
         "Just look at this flower by me.", fly_to=("flower", "@id")
     ),
     "teach_slot": _say("See the little hive in slot five? Press 5 to hold it."),
-    "teach_click": _say("Now, holding the hive, right-click the flower!"),
+    "teach_click": _say("Now, holding the hive, left-click the flower!"),
     "pollinate_reminder_0": _say(
-        "Hold the hive from slot five and right-click any flower."
+        "Hold the hive from slot five and left-click any flower."
     ),
     "pollinate_reminder_1": _say(
-        "Pick any flower you like and right-click it with the hive."
+        "Pick any flower you like and left-click it with the hive."
     ),
     # First pollination, narrated in the order things actually happen on screen.
     "first_pollinated": _say("You did it! Now watch the big beehive."),
@@ -418,7 +421,7 @@ _DIVERSIFY: dict[str, Beat] = {
     "go": _say("Pollinate any flower and let's experiment."),
     "pollinate_reminder_0": _say("Pick any flower and pollinate it, let's try stuff."),
     "pollinate_reminder_1": _say(
-        "Hold the hive from slot five and right-click a flower."
+        "Hold the hive from slot five and left-click a flower."
     ),
     # First pollination: grow the circle, then the lever.
     "press_b": _say(

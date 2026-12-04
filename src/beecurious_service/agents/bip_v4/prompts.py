@@ -27,7 +27,7 @@ HOW THE GARDEN WORKS (true facts you can rely on):
   for every flower). For smell, nectar and water: under about 3.3 is low, 3.3 to 4.7 is medium,
   above 4.7 is high.
 - POLLINATING: point at a flower, a little beehive item appears in hotbar slot 5, hold it and
-  right-click the flower.
+  left-click the flower.
 - WHAT HAPPENS WHEN YOU POLLINATE: the big beehive flies to the middle of all the flowers the player
   has pollinated so far, a glowing pollen circle appears around it, flower buds sprout inside the
   circle, the 3 buds closest to the hive get the numbers 1, 2 and 3 (1 = top pick), pollen flies
